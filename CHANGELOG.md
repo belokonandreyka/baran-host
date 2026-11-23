@@ -3,6 +3,13 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.22
+
+- `baran push clear` tells only the phones the push reached. A phone set to
+  "questions and permissions only" was sent a silent push after every turn
+  it never heard about, and iOS delivers only a few silent pushes an hour:
+  the ones that mattered could be dropped.
+
 ## 0.3.21
 
 - A question you answered at the computer or on another phone comes off the phones' screens: `baran push clear`, sent by the Claude Code hooks and the pi extension (needs Baran 1.0.6 build 22 on the phone)

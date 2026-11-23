@@ -101,6 +101,21 @@ class ClearTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def test_only_the_phones_a_push_reached_are_told(self):
+        devices = [{"relay": "https://r", "id": "a", "secret": "s", "key": "AA=="},
+                   {"relay": "https://r", "id": "q", "secret": "s", "key": "AA==", "asks_only": True}]
+        with open(os.path.join(self.folder.name, "devices.json"), "w") as out:
+            json.dump(devices, out)
+        push.send("pi · x", "Done")
+        push.clear("pi · x")
+        self.assertEqual(self.cleared, [("a", "pi · x")])
+        # A question reaches both; a finished turn before it is not forgotten.
+        self.cleared.clear()
+        push.send("pi · x", "Done")
+        push.send("pi · x", "Asks: Which?", kind="ask")
+        push.clear("pi · x")
+        self.assertEqual(sorted(self.cleared), [("a", "pi · x"), ("q", "pi · x")])
+
     def test_nothing_is_sent_when_nothing_waits(self):
         push.clear("Claude · x")
         self.assertEqual(self.cleared, [])

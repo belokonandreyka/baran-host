@@ -186,15 +186,16 @@ def send(title, body, only_always=False, kind=None, tool=None):
         devices = [d for d in devices if not d.get("asks_only")]
     if not devices:
         return 0
-    gone, failed, reached = [], 0, False
+    gone, failed, reached = [], 0, []
     for device in [d for d in devices if d.get("relay")]:
         sent, lost = send_relayed(device, title, body, kind)
         failed += not sent
-        reached = reached or sent
+        if sent:
+            reached.append(device["id"])
         if lost:
             gone.append(device["id"])
     if reached:
-        remember(title, tool)
+        remember(title, tool, reached)
     direct = [d for d in devices if d.get("token") and not d.get("relay")]
     try:
         config = json.load(open(os.path.join(BASE, "apns.json"))) if direct else None
@@ -235,13 +236,21 @@ def waiting_file(title):
     return os.path.join(BASE, "waiting", hashlib.sha256(key.encode()).hexdigest()[:24])
 
 
-def remember(title, tool=None):
-    """A push from here is on the phones until `clear` takes it off."""
+def remember(title, tool=None, devices=None):
+    """A push from here is on the phones until `clear` takes it off.
+    `devices`: the ids of the phones it reached; only they are told to drop
+    it. iOS delivers few silent pushes an hour, and one spent on a phone
+    that shows nothing is one a real question may then go without."""
     try:
         path = waiting_file(title)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            earlier = json.load(open(path)).get("devices") or []
+        except (OSError, ValueError, AttributeError):
+            earlier = []
+        reached = sorted(set(earlier) | set(devices or []))
         with open(path, "w") as out:
-            json.dump({"title": title, "tool": tool, "at": int(time.time())}, out)
+            json.dump({"title": title, "tool": tool, "at": int(time.time()), "devices": reached}, out)
     except OSError:
         pass
 
@@ -280,8 +289,10 @@ def clear(title, tool=None):
         devices = json.load(open(os.path.join(BASE, "devices.json")))
     except (OSError, ValueError):
         return 0
+    # A marker from before 0.3.22 names no phones: all of them are told.
+    reached = waiting.get("devices")
     for device in devices:
-        if device.get("relay") and device.get("key"):
+        if device.get("relay") and device.get("key") and (reached is None or device.get("id") in reached):
             clear_relayed(device, waiting.get("title") or title)
     return 0
 
