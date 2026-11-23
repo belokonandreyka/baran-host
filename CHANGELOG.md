@@ -5,10 +5,7 @@ update button. One version per `## ` heading, one change per `- ` line.
 
 ## 0.3.22
 
-- `baran push clear` tells only the phones the push reached. A phone set to
-  "questions and permissions only" was sent a silent push after every turn
-  it never heard about, and iOS delivers only a few silent pushes an hour:
-  the ones that mattered could be dropped.
+- `baran push clear` tells only the phones the push reached: a phone set to "questions and permissions only" was sent a silent push after every turn it never heard about, and iOS delivers so few silent pushes an hour that the ones that mattered could be dropped
 
 ## 0.3.21
 
