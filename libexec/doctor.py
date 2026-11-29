@@ -1,8 +1,8 @@
 """What works on this host for the Baran app, and the hooks it can set up.
 
   baran doctor [--json]              checks, versions and integrations
-  baran integrate claude|codex|hermes|pi           install or update one integration
-  baran integrate claude|codex|hermes|pi --remove  take it out again
+  baran integrate claude|codex|hermes|pi|antigravity           install or update one integration
+  baran integrate claude|codex|hermes|pi|antigravity --remove  take it out again
   baran fix herdr                                  install herdr with its own installer
 
 The app runs these over SSH; --json is what it reads.
@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BASE = os.path.expanduser("~/.config/baran")
 CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 CODEX_HOOKS = os.path.expanduser("~/.codex/hooks.json")
+ANTIGRAVITY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
 CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
 CODEX_EVENTS = ("Stop", "PermissionRequest")
 # Stop: the reply. The others: Claude waits for you (a permission, a
@@ -384,6 +385,41 @@ def integrate_claude(remove):
         out.write("\n")
 
 
+def antigravity_state():
+    """Antigravity has one thing to set up: the status line that records the
+    plan quota. Someone else's line is left alone ("partial")."""
+    present = bool(shutil.which("agy")) or os.path.isdir(os.path.dirname(ANTIGRAVITY_SETTINGS))
+    line = ((read_json(ANTIGRAVITY_SETTINGS) or {}).get("statusLine") or {}).get("command", "")
+    if not line:
+        state = "missing"
+    elif line == f"{command_path()} statusline antigravity":
+        state = "installed"
+    elif "baran statusline antigravity" in line:
+        state = "outdated"
+    else:
+        state = "partial"
+    return {"id": "antigravity", "name": "Antigravity", "present": present, "state": state}
+
+
+def integrate_antigravity(remove):
+    settings = read_json(ANTIGRAVITY_SETTINGS) or {}
+    line = (settings.get("statusLine") or {}).get("command", "")
+    if remove:
+        if "baran statusline antigravity" not in line:
+            return
+        settings.pop("statusLine")
+    elif not line or "baran statusline antigravity" in line:
+        # Antigravity's own line stays above ours.
+        settings["statusLine"] = {"type": "command", "command": f"{command_path()} statusline antigravity",
+                                  "stack_with_default": True}
+    else:
+        return
+    os.makedirs(os.path.dirname(ANTIGRAVITY_SETTINGS), exist_ok=True)
+    with open(ANTIGRAVITY_SETTINGS, "w", encoding="utf-8") as out:
+        json.dump(settings, out, indent=2, ensure_ascii=False)
+        out.write("\n")
+
+
 def integrate_pi(remove):
     target = os.path.join(PI_EXTENSIONS, "baran-push.ts")
     if remove:
@@ -403,7 +439,7 @@ def report():
         "install": install_kind(),
         "update_command": update_command(),
         "checks": checks(),
-        "integrations": [claude_state(), codex_state(), hermes_state(), pi_state()],
+        "integrations": [claude_state(), codex_state(), hermes_state(), pi_state(), antigravity_state()],
         "settings": settings.load(),
     }
 
@@ -425,9 +461,10 @@ def doctor(arguments):
 def integrate(arguments):
     names = [a for a in arguments if not a.startswith("-")]
     actions = {"claude": (integrate_claude, claude_state), "codex": (integrate_codex, codex_state),
-               "hermes": (integrate_hermes, hermes_state), "pi": (integrate_pi, pi_state)}
+               "hermes": (integrate_hermes, hermes_state), "pi": (integrate_pi, pi_state),
+               "antigravity": (integrate_antigravity, antigravity_state)}
     if len(names) != 1 or names[0] not in actions:
-        print("usage: baran integrate claude|codex|hermes|pi [--remove]", file=sys.stderr)
+        print("usage: baran integrate claude|codex|hermes|pi|antigravity [--remove]", file=sys.stderr)
         return 2
     change, state = actions[names[0]]
     change("--remove" in arguments)

@@ -3,6 +3,11 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.23
+
+- The Gemini quota of the Antigravity CLI (`agy`) in the app's usage, next to Claude and Codex: `baran integrate antigravity` sets a status line that records it (needs Baran 1.0.8 build 27 on the phone)
+- The Codex and Gemini limits no longer stand still while their CLIs are not used: when the app looks, the host asks ChatGPT with Codex's own login (only read, never renewed) and opens Antigravity for a few seconds with nothing typed, each at most every 5 to 10 minutes
+
 ## 0.3.22
 
 - `baran push clear` tells only the phones the push reached: a phone set to "questions and permissions only" was sent a silent push after every turn it never heard about, and iOS delivers so few silent pushes an hour that the ones that mattered could be dropped

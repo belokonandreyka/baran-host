@@ -15,6 +15,15 @@ you connect to and does three things:
 - `baran statusline` is a Claude Code status line that also records your plan
   limits, so the app can show them. Every five minutes it also asks Anthropic
   for the per-model weekly limits (Fable), using Claude Code's own login.
+- `baran statusline antigravity` does the same for the Antigravity CLI
+  (`agy`): a status line that records the Gemini quota of your plan
+  (`baran integrate antigravity` sets it up).
+- When the app looks at the usage, the host brings the numbers up to date
+  without the CLIs running: it asks ChatGPT for the Codex limits with the
+  login Codex keeps in `~/.codex/auth.json` (only read, never renewed), and
+  opens `agy` for a few seconds with nothing typed so that its status line
+  runs once. Each at most every 5 to 10 minutes; taking the Antigravity
+  integration out stops its refreshes.
 
 Needs Python 3 and nothing else. macOS and Linux.
 
@@ -145,6 +154,8 @@ first, then attaches. On Linux it is plain `herdr --session SESSION`.
 | `~/.config/baran/devices.json` (relay id, secret and seal key per phone; mode 600) | app | `baran push` |
 | `~/.claude/usage-limits.json` | `baran statusline` | app |
 | `~/.claude/usage-scoped.json` | `baran statusline` | app |
+| `~/.codex/usage-limits.json` | `baran statusline --refresh-if-stale` | app |
+| `~/.gemini/antigravity-cli/usage-limits.json` | `baran statusline antigravity` | app |
 
 ## License
 
