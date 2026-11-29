@@ -3,6 +3,10 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.24
+
+- Pushes from the Antigravity CLI (`agy`): when it finishes a turn or waits on a permission, and the push comes off the phones when it goes on. `baran integrate antigravity` now adds its hooks as well; the app offers the update
+
 ## 0.3.23
 
 - The Gemini quota of the Antigravity CLI (`agy`) in the app's usage, next to Claude and Codex: `baran integrate antigravity` sets a status line that records it (needs Baran 1.0.8 build 27 on the phone)

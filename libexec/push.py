@@ -16,6 +16,7 @@ Apple directly and need the APNs key from the developer account here.
                                     sent when no push is waiting from here)
   baran push claude-hook            notify, fed by a Claude Code hook on stdin
   baran push codex-hook             the same for a Codex hook (Stop, PermissionRequest)
+  baran push antigravity-hook       the same for an Antigravity CLI hook
 
 Phones, ~/.config/baran/devices.json: written by the app over SSH.
 Only for direct sending, ~/.config/baran/apns.json:
@@ -398,6 +399,33 @@ def codex_hook():
     return 0
 
 
+def antigravity_hook():
+    """Antigravity CLI (`agy`) hooks: Stop when the turn is over, a
+    permission it waits on, and PreInvocation when it goes on (you answered,
+    so the phones drop the push). Nothing is printed: no decision is given."""
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(event, dict):
+        return 0
+    folder = os.path.basename(event.get("cwd") or "") or "Antigravity"
+    title = f"Antigravity · {folder}"
+    name = event.get("hookEventName")
+    if name == "Stop":
+        # Still going on by itself (a continuation, subagents): not yet yours.
+        if event.get("continuationActive") or event.get("fullyIdle") is False:
+            return 0
+        return notify(title, "Finished and is waiting for you.")
+    if name == "PermissionRequest":
+        tool = event.get("toolName") or event.get("tool_name") or ""
+        detail = excerpt(str(tool), 120) if tool else ""
+        return send(title, "Needs permission" + (f": {detail}" if detail else ""), kind="ask")
+    if name == "PreInvocation":
+        return clear(title)
+    return 0
+
+
 def split_kind(args):
     """(kind, the rest) for `send|notify [--kind KIND] TITLE BODY`."""
     if len(args) >= 2 and args[0] == "--kind":
@@ -415,6 +443,8 @@ if __name__ == "__main__":
         sys.exit(clear(sys.argv[2]))
     if sys.argv[1:2] == ["claude-hook"]:
         sys.exit(claude_hook())
+    if sys.argv[1:2] == ["antigravity-hook"]:
+        sys.exit(antigravity_hook())
     if sys.argv[1:2] == ["codex-hook"]:
         sys.exit(codex_hook())
     print(__doc__, file=sys.stderr)

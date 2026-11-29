@@ -58,6 +58,24 @@ class PushKindTest(unittest.TestCase):
         stop = {"hook_event_name": "Stop", "cwd": "/x", "last_assistant_message": "done"}
         self.assertIsNone(self.hook("claude_hook", stop))
 
+    def test_antigravity_stop_waits_for_the_turn_to_be_over(self):
+        stop = {"hookEventName": "Stop", "cwd": "/x/weather", "fullyIdle": True, "continuationActive": False}
+        calls = []
+        self.assertIsNone(self.hook("antigravity_hook", stop, calls=calls))
+        self.assertEqual(calls[0][1], ("Antigravity · weather", "Finished and is waiting for you."))
+        calls = []
+        with mock.patch("sys.stdin", io.StringIO(json.dumps({**stop, "continuationActive": True}))), \
+                mock.patch.object(push, "send", side_effect=lambda *a, **k: calls.append(a) or 0):
+            push.antigravity_hook()
+        self.assertEqual(calls, [])
+        self.assertEqual(self.hook("antigravity_hook", {"hookEventName": "PermissionRequest", "cwd": "/x"}), "ask")
+
+    def test_antigravity_going_on_clears(self):
+        with mock.patch("sys.stdin", io.StringIO(json.dumps({"hookEventName": "PreInvocation", "cwd": "/x/weather"}))), \
+                mock.patch.object(push, "clear", return_value=0) as clear:
+            push.antigravity_hook()
+        clear.assert_called_once_with("Antigravity · weather")
+
     def test_questions_are_not_silenced_at_the_mac(self):
         for function in ("claude_hook", "codex_hook"):
             calls = []

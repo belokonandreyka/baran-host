@@ -44,7 +44,9 @@ class IntegrationTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.mkdtemp()
         self.path = os.path.join(folder, "antigravity-cli", "settings.json")
+        self.hooks = os.path.join(folder, "config", "hooks.json")
         for patch in (mock.patch.object(doctor, "ANTIGRAVITY_SETTINGS", self.path),
+                      mock.patch.object(doctor, "ANTIGRAVITY_HOOKS", self.hooks),
                       mock.patch.object(doctor, "command_path", lambda: "/opt/bin/baran")):
             patch.start()
             self.addCleanup(patch.stop)
@@ -68,11 +70,32 @@ class IntegrationTest(unittest.TestCase):
         doctor.integrate_antigravity(True)
         self.assertEqual(self.read(), {"model": "Gemini"})
 
+    def test_hooks_go_beside_other_groups_and_come_out_alone(self):
+        os.makedirs(os.path.dirname(self.hooks))
+        with open(self.hooks, "w") as out:
+            json.dump({"moshi-hook": {"Stop": [], "enabled": True}}, out)
+        doctor.integrate_antigravity(False)
+        with open(self.hooks) as handle:
+            hooks = json.load(handle)
+        self.assertEqual(sorted(hooks), ["baran", "moshi-hook"])
+        self.assertEqual(hooks["baran"]["Stop"][0]["command"], "/opt/bin/baran push antigravity-hook")
+        self.assertEqual(sorted(k for k in hooks["baran"] if k != "enabled"), sorted(doctor.ANTIGRAVITY_EVENTS))
+        doctor.integrate_antigravity(True)
+        with open(self.hooks) as handle:
+            self.assertEqual(json.load(handle), {"moshi-hook": {"Stop": [], "enabled": True}})
+        self.assertEqual(doctor.antigravity_state()["state"], "missing")
+
+    def test_the_status_line_alone_from_0_3_23_is_outdated(self):
+        self.write({"statusLine": {"type": "command", "command": "/opt/bin/baran statusline antigravity"}})
+        self.assertEqual(doctor.antigravity_state()["state"], "outdated")
+
     def test_someone_elses_line_stays(self):
         self.write({"statusLine": {"type": "command", "command": "my-line"}})
         doctor.integrate_antigravity(False)
         doctor.integrate_antigravity(True)
         self.assertEqual(self.read()["statusLine"]["command"], "my-line")
+        self.assertEqual(doctor.antigravity_state()["state"], "missing")
+        doctor.integrate_antigravity(False)
         self.assertEqual(doctor.antigravity_state()["state"], "partial")
 
     def test_a_line_from_another_install_is_outdated(self):

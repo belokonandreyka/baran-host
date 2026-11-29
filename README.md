@@ -107,6 +107,11 @@ PermissionRequest to `~/.codex/hooks.json`, after any hooks already there.
 Codex runs hooks only with `hooks = true` under `[features]` in
 `~/.codex/config.toml`, and may ask to trust new ones.
 
+`baran integrate antigravity` adds `baran push antigravity-hook` for Stop,
+PermissionRequest and PreInvocation as its own group `baran` in
+`~/.gemini/config/hooks.json`, beside the groups of other tools, and sets the
+status line that records the Gemini quota.
+
 ### Hermes
 
 `baran integrate hermes` installs the `baran-push` plugin into

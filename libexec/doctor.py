@@ -23,6 +23,8 @@ BASE = os.path.expanduser("~/.config/baran")
 CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 CODEX_HOOKS = os.path.expanduser("~/.codex/hooks.json")
 ANTIGRAVITY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+ANTIGRAVITY_HOOKS = os.path.expanduser("~/.gemini/config/hooks.json")
+ANTIGRAVITY_EVENTS = ("Stop", "PermissionRequest", "PreInvocation")
 CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
 CODEX_EVENTS = ("Stop", "PermissionRequest")
 # Stop: the reply. The others: Claude waits for you (a permission, a
@@ -385,23 +387,50 @@ def integrate_claude(remove):
         out.write("\n")
 
 
+def antigravity_hooks(path):
+    """Our group in Antigravity's hooks file: one command per event."""
+    return {**{event: [{"command": f"{path} push antigravity-hook", "timeout": 10, "type": "command"}]
+               for event in ANTIGRAVITY_EVENTS}, "enabled": True}
+
+
 def antigravity_state():
-    """Antigravity has one thing to set up: the status line that records the
-    plan quota. Someone else's line is left alone ("partial")."""
+    """Antigravity has two things to set up: the hooks that send pushes and
+    the status line that records the plan quota. Someone else's status line
+    is left alone; the pushes then work and the quota does not ("partial")."""
     present = bool(shutil.which("agy")) or os.path.isdir(os.path.dirname(ANTIGRAVITY_SETTINGS))
+    path = command_path()
     line = ((read_json(ANTIGRAVITY_SETTINGS) or {}).get("statusLine") or {}).get("command", "")
-    if not line:
+    hooks = (read_json(ANTIGRAVITY_HOOKS) or {}).get("baran")
+    line_ours = "baran statusline antigravity" in line
+    if not hooks and not line_ours:
         state = "missing"
-    elif line == f"{command_path()} statusline antigravity":
+    elif hooks == antigravity_hooks(path) and line == f"{path} statusline antigravity":
         state = "installed"
-    elif "baran statusline antigravity" in line:
-        state = "outdated"
-    else:
+    elif hooks == antigravity_hooks(path) and line and not line_ours:
         state = "partial"
+    else:
+        state = "outdated"
     return {"id": "antigravity", "name": "Antigravity", "present": present, "state": state}
 
 
+def write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as out:
+        json.dump(value, out, indent=2, ensure_ascii=False)
+        out.write("\n")
+
+
 def integrate_antigravity(remove):
+    hooks = read_json(ANTIGRAVITY_HOOKS)
+    if hooks is None and os.path.exists(ANTIGRAVITY_HOOKS) and os.path.getsize(ANTIGRAVITY_HOOKS):
+        sys.exit("~/.gemini/config/hooks.json is not valid JSON; not touching it")
+    hooks = hooks or {}
+    if remove:
+        if hooks.pop("baran", None) is not None:
+            write_json(ANTIGRAVITY_HOOKS, hooks)
+    else:
+        hooks["baran"] = antigravity_hooks(command_path())
+        write_json(ANTIGRAVITY_HOOKS, hooks)
     settings = read_json(ANTIGRAVITY_SETTINGS) or {}
     line = (settings.get("statusLine") or {}).get("command", "")
     if remove:
@@ -414,10 +443,7 @@ def integrate_antigravity(remove):
                                   "stack_with_default": True}
     else:
         return
-    os.makedirs(os.path.dirname(ANTIGRAVITY_SETTINGS), exist_ok=True)
-    with open(ANTIGRAVITY_SETTINGS, "w", encoding="utf-8") as out:
-        json.dump(settings, out, indent=2, ensure_ascii=False)
-        out.write("\n")
+    write_json(ANTIGRAVITY_SETTINGS, settings)
 
 
 def integrate_pi(remove):
