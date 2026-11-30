@@ -399,6 +399,63 @@ def codex_hook():
     return 0
 
 
+def antigravity_asked(transcript):
+    """(step, question) when the last thing in an Antigravity conversation
+    is the agent asking the user: its `ask_question` call, with no result
+    after it yet. None otherwise."""
+    try:
+        with open(transcript, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 200_000))
+            lines = handle.read().decode("utf-8", "replace").strip().split("\n")
+        last = json.loads(lines[-1])
+    except (OSError, ValueError, IndexError):
+        return None
+    if not isinstance(last, dict) or last.get("type") != "PLANNER_RESPONSE":
+        return None
+    for call in last.get("tool_calls") or []:
+        if not isinstance(call, dict) or str(call.get("name") or "").strip('"') != "ask_question":
+            continue
+        arguments = call.get("args")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                arguments = {}
+        questions = (arguments or {}).get("questions") if isinstance(arguments, dict) else None
+        first = questions[0] if isinstance(questions, list) and questions and isinstance(questions[0], dict) else {}
+        return last.get("step_index"), str(first.get("question") or "")
+    return None
+
+
+def antigravity_marker(transcript):
+    return os.path.join(BASE, "antigravity", hashlib.sha256(transcript.encode()).hexdigest()[:24])
+
+
+def antigravity_watch(transcript, title, limit=1800, tick=1.0):
+    """Antigravity runs no hook while it waits on a question, so from the
+    start of a model call until its end (the marker the next hook leaves)
+    the conversation file is watched for one."""
+    marker = antigravity_marker(transcript)
+    started = time.time()
+    told = seen = None
+    while time.time() - started < limit:
+        time.sleep(tick)
+        try:
+            if os.path.getmtime(marker) >= started:
+                return 0
+        except OSError:
+            pass
+        asked = antigravity_asked(transcript)
+        # Seen on two looks in a row: a call that is answered at once
+        # (an automatic reply) is not a wait.
+        if asked and asked[0] == seen and asked[0] != told:
+            told = asked[0]
+            send(title, "Asks: " + excerpt(asked[1]) if asked[1] else "Has a question for you.", kind="ask")
+        seen = asked[0] if asked else None
+    return 0
+
+
 def antigravity_hook():
     """Antigravity CLI (`agy`) hooks: Stop when the turn is over, a
     permission it waits on, and PreInvocation when it goes on (you answered,
@@ -412,6 +469,16 @@ def antigravity_hook():
     folder = os.path.basename(event.get("cwd") or "") or "Antigravity"
     title = f"Antigravity · {folder}"
     name = event.get("hookEventName")
+    transcript = event.get("transcriptPath")
+    if name in ("Stop", "PostInvocation") and isinstance(transcript, str):
+        # The model call is over: whoever watches it for a question stops.
+        marker = antigravity_marker(transcript)
+        try:
+            os.makedirs(os.path.dirname(marker), exist_ok=True)
+            with open(marker, "w"):
+                pass
+        except OSError:
+            pass
     if name == "Stop":
         # Still going on by itself (a continuation, subagents): not yet yours.
         if event.get("continuationActive") or event.get("fullyIdle") is False:
@@ -422,7 +489,12 @@ def antigravity_hook():
         detail = excerpt(str(tool), 120) if tool else ""
         return send(title, "Needs permission" + (f": {detail}" if detail else ""), kind="ask")
     if name == "PreInvocation":
-        return clear(title)
+        result = clear(title)
+        if isinstance(transcript, str):
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "antigravity-watch", transcript, title],
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        return result
     return 0
 
 
@@ -443,6 +515,8 @@ if __name__ == "__main__":
         sys.exit(clear(sys.argv[2]))
     if sys.argv[1:2] == ["claude-hook"]:
         sys.exit(claude_hook())
+    if sys.argv[1:2] == ["antigravity-watch"] and len(sys.argv) == 4:
+        sys.exit(antigravity_watch(sys.argv[2], sys.argv[3]))
     if sys.argv[1:2] == ["antigravity-hook"]:
         sys.exit(antigravity_hook())
     if sys.argv[1:2] == ["codex-hook"]:

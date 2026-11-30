@@ -76,6 +76,62 @@ class PushKindTest(unittest.TestCase):
             push.antigravity_hook()
         clear.assert_called_once_with("Antigravity · weather")
 
+    def transcript(self, *records):
+        import tempfile
+        handle = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        handle.write("\n".join(json.dumps(r) for r in records) + "\n")
+        handle.close()
+        self.addCleanup(os.remove, handle.name)
+        return handle.name
+
+    def test_antigravity_question_is_the_last_thing_in_the_conversation(self):
+        ask = {"step_index": 9, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "ask_question", "args": {"questions": [{"question": "Which?", "options": ["A", "B"]}]}}]}
+        old = {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "\"ask_question\"", "args": json.dumps({"questions": [{"question": "Old?"}]})}]}
+        answered = {"step_index": 10, "type": "GENERIC", "status": "DONE"}
+        self.assertEqual(push.antigravity_asked(self.transcript(ask)), (9, "Which?"))
+        self.assertEqual(push.antigravity_asked(self.transcript(old)), (3, "Old?"))
+        self.assertIsNone(push.antigravity_asked(self.transcript(ask, answered)))
+        self.assertIsNone(push.antigravity_asked(self.transcript({"type": "PLANNER_RESPONSE", "content": "hi"})))
+        self.assertIsNone(push.antigravity_asked("/nope"))
+
+    def test_antigravity_watch_tells_once_and_stops_at_the_marker(self):
+        import tempfile
+        path = self.transcript({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "ask_question", "args": {"questions": [{"question": "Which?"}]}}]})
+        sent = []
+        looks = {"n": 0}
+
+        def sleep(_):
+            looks["n"] += 1
+            if looks["n"] == 5:
+                marker = push.antigravity_marker(path)
+                os.makedirs(os.path.dirname(marker), exist_ok=True)
+                open(marker, "w").close()
+                os.utime(marker, (push.time.time() + 5, push.time.time() + 5))
+
+        with mock.patch.object(push, "BASE", tempfile.mkdtemp()), mock.patch.object(push.time, "sleep", sleep), \
+                mock.patch.object(push, "send", side_effect=lambda t, b, kind=None: sent.append((t, b, kind)) or 0):
+            push.antigravity_watch(path, "Antigravity · x", limit=60)
+        self.assertEqual(sent, [("Antigravity · x", "Asks: Which?", "ask")])
+        self.assertEqual(looks["n"], 5)
+
+    def test_antigravity_model_call_starts_a_watch_and_its_end_leaves_the_marker(self):
+        import tempfile
+        base = tempfile.mkdtemp()
+        event = {"hookEventName": "PreInvocation", "cwd": "/x/weather", "transcriptPath": "/t/transcript.jsonl"}
+        with mock.patch.object(push, "BASE", base), mock.patch.object(push, "clear", return_value=0), \
+                mock.patch.object(push.subprocess, "Popen") as popen, \
+                mock.patch("sys.stdin", io.StringIO(json.dumps(event))):
+            push.antigravity_hook()
+            self.assertEqual(popen.call_args[0][0][2:], ["antigravity-watch", "/t/transcript.jsonl", "Antigravity · weather"])
+            self.assertFalse(os.path.exists(push.antigravity_marker("/t/transcript.jsonl")))
+        with mock.patch.object(push, "BASE", base), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps({**event, "hookEventName": "PostInvocation"}))):
+            push.antigravity_hook()
+            self.assertTrue(os.path.exists(push.antigravity_marker("/t/transcript.jsonl")))
+
     def test_questions_are_not_silenced_at_the_mac(self):
         for function in ("claude_hook", "codex_hook"):
             calls = []

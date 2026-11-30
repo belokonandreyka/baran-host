@@ -3,6 +3,10 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.25
+
+- A push when the Antigravity CLI (`agy`) asks a question: it runs no hook while a question waits, so the host now watches the conversation during a turn. Run `baran integrate antigravity` once more, or take the update the app offers
+
 ## 0.3.24
 
 - Pushes from the Antigravity CLI (`agy`): when it finishes a turn or waits on a permission, and the push comes off the phones when it goes on. `baran integrate antigravity` now adds its hooks as well; the app offers the update

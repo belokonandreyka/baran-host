@@ -24,7 +24,7 @@ CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
 CODEX_HOOKS = os.path.expanduser("~/.codex/hooks.json")
 ANTIGRAVITY_SETTINGS = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
 ANTIGRAVITY_HOOKS = os.path.expanduser("~/.gemini/config/hooks.json")
-ANTIGRAVITY_EVENTS = ("Stop", "PermissionRequest", "PreInvocation")
+ANTIGRAVITY_EVENTS = ("Stop", "PermissionRequest", "PreInvocation", "PostInvocation")
 CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
 CODEX_EVENTS = ("Stop", "PermissionRequest")
 # Stop: the reply. The others: Claude waits for you (a permission, a

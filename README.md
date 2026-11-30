@@ -108,9 +108,11 @@ Codex runs hooks only with `hooks = true` under `[features]` in
 `~/.codex/config.toml`, and may ask to trust new ones.
 
 `baran integrate antigravity` adds `baran push antigravity-hook` for Stop,
-PermissionRequest and PreInvocation as its own group `baran` in
-`~/.gemini/config/hooks.json`, beside the groups of other tools, and sets the
-status line that records the Gemini quota.
+PermissionRequest, PreInvocation and PostInvocation as its own group `baran`
+in `~/.gemini/config/hooks.json`, beside the groups of other tools, and sets
+the status line that records the Gemini quota. `agy` runs no hook while a
+question of its waits, so during a turn a small watcher reads the
+conversation's transcript and sends the push once a question stands there.
 
 ### Hermes
 
