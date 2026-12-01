@@ -45,10 +45,11 @@ def line(data, quota):
     return " · ".join(p for p in parts if p)
 
 
-def main():
+def main(wrapped=None):
+    raw = sys.stdin.read()
     try:
-        data = json.load(sys.stdin)
-    except Exception:
+        data = json.loads(raw)
+    except ValueError:
         data = {}
     if not isinstance(data, dict):
         data = {}
@@ -59,6 +60,15 @@ def main():
                 json.dump({"quota": quota, "plan": data.get("plan_tier"), "ts": time.time()}, out)
             os.replace(LIMITS + ".tmp", LIMITS)
         except OSError:
+            pass
+    if wrapped:
+        # The user's own status line: it gets what Antigravity sent and
+        # its output is the line.
+        try:
+            done = subprocess.run(wrapped, shell=True, input=raw, capture_output=True, text=True, timeout=8)
+            sys.stdout.write(done.stdout)
+            return
+        except (OSError, subprocess.SubprocessError):
             pass
     print(line(data, quota))
 
@@ -184,5 +194,7 @@ if __name__ == "__main__":
         refresh()
     elif sys.argv[1:2] == ["--refresh-if-stale"]:
         refresh_if_stale()
+    elif sys.argv[1:2] == ["--wrap"] and len(sys.argv) == 3:
+        main(sys.argv[2])
     else:
         main()

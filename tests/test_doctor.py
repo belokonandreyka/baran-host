@@ -25,5 +25,22 @@ class StatusLineTest(unittest.TestCase):
         self.assertFalse(doctor.calls_baran_statusline(""))
 
 
+class EnglishTest(unittest.TestCase):
+    def test_the_terminal_report_has_no_ukrainian_left(self):
+        import re
+        source = open(doctor.__file__, encoding="utf-8").read()
+        checks = source[source.index("def checks("):source.index("def claude_state(")]
+        texts = [t for t in re.findall(r'"([^"]*)"', checks) if re.search("[а-яіїє]", t, re.I)]
+        self.assertGreater(len(texts), 10)
+        for text in texts:
+            text = re.sub(r": (\{.*\})?$", "", text)
+            self.assertNotRegex(doctor.english(text), "[а-яіїєА-ЯІЇЄ]", text)
+
+    def test_lists_and_counts_keep_their_values(self):
+        self.assertEqual(doctor.english("Зареєстровано пристроїв: 2"), "Devices registered: 2")
+        self.assertEqual(doctor.english("Бракує: openssl, curl з HTTP/2"), "Missing: openssl, curl with HTTP/2")
+        self.assertEqual(doctor.english("herdr"), "herdr")
+
+
 if __name__ == "__main__":
     unittest.main()

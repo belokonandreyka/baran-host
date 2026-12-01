@@ -11,6 +11,7 @@ import filecmp
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -393,10 +394,32 @@ def antigravity_hooks(path):
                for event in ANTIGRAVITY_EVENTS}, "enabled": True}
 
 
+def antigravity_line(path, line):
+    """The status line command to set, or None to leave it alone. Someone
+    else's line is kept: ours runs it and prints what it prints, and only
+    reads the quota on the way."""
+    plain = f"{path} statusline antigravity"
+    if not line:
+        return plain
+    if "baran statusline antigravity" in line:
+        wrapped = antigravity_wrapped(line)
+        return plain + " --wrap " + shlex.quote(wrapped) if wrapped else plain
+    return plain + " --wrap " + shlex.quote(line)
+
+
+def antigravity_wrapped(line):
+    """The user's own command inside our wrapping one, or None."""
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        return None
+    return words[-1] if len(words) >= 2 and words[-2] == "--wrap" else None
+
+
 def antigravity_state():
     """Antigravity has two things to set up: the hooks that send pushes and
     the status line that records the plan quota. Someone else's status line
-    is left alone; the pushes then work and the quota does not ("partial")."""
+    not yet wrapped (set up before 0.3.26) is "partial": pushes, no quota."""
     present = bool(shutil.which("agy")) or os.path.isdir(os.path.dirname(ANTIGRAVITY_SETTINGS))
     path = command_path()
     line = ((read_json(ANTIGRAVITY_SETTINGS) or {}).get("statusLine") or {}).get("command", "")
@@ -404,7 +427,7 @@ def antigravity_state():
     line_ours = "baran statusline antigravity" in line
     if not hooks and not line_ours:
         state = "missing"
-    elif hooks == antigravity_hooks(path) and line == f"{path} statusline antigravity":
+    elif hooks == antigravity_hooks(path) and line_ours and line == antigravity_line(path, line):
         state = "installed"
     elif hooks == antigravity_hooks(path) and line and not line_ours:
         state = "partial"
@@ -436,13 +459,17 @@ def integrate_antigravity(remove):
     if remove:
         if "baran statusline antigravity" not in line:
             return
-        settings.pop("statusLine")
-    elif not line or "baran statusline antigravity" in line:
+        wrapped = antigravity_wrapped(line)
+        if wrapped:
+            settings["statusLine"]["command"] = wrapped
+        else:
+            settings.pop("statusLine")
+    elif not line:
         # Antigravity's own line stays above ours.
-        settings["statusLine"] = {"type": "command", "command": f"{command_path()} statusline antigravity",
+        settings["statusLine"] = {"type": "command", "command": antigravity_line(command_path(), line),
                                   "stack_with_default": True}
     else:
-        return
+        settings["statusLine"]["command"] = antigravity_line(command_path(), line)
     write_json(ANTIGRAVITY_SETTINGS, settings)
 
 
@@ -470,6 +497,42 @@ def report():
     }
 
 
+# The app shows the checks in its own language and looks the texts up by
+# the Ukrainian originals, so those stay in --json; the terminal gets English.
+ENGLISH = {
+    "Ключ сповіщень": "Notification key",
+    "Не потрібен: пуші йдуть зашифрованими через релей baran.party":
+        "Not needed: pushes go encrypted through the baran.party relay",
+    "~/.config/baran/apns.json і ключ .p8 на місці": "~/.config/baran/apns.json and the .p8 key are in place",
+    "Немає ~/.config/baran/apns.json або ключа .p8: пуші не підуть":
+        "No ~/.config/baran/apns.json or .p8 key: pushes will not go out",
+    "Телефон": "Phone",
+    "Зареєстровано пристроїв": "Devices registered",
+    "Жоден телефон не зареєстрований: увімкніть сповіщення в застосунку":
+        "No phone is registered: turn notifications on in the app",
+    "Інструменти для пушів": "Tools for pushes",
+    "python3, openssl і curl з HTTP/2": "python3, openssl and curl with HTTP/2",
+    "Бракує": "Missing",
+    "curl з HTTP/2": "curl with HTTP/2",
+    "Сесії, сайдбар і чат; herdr-core теж": "Sessions, sidebar and chat; herdr-core too",
+    "Сесії, сайдбар і чат": "Sessions, sidebar and chat",
+    "herdr-core: термінали, сайдбар і чат": "herdr-core: terminals, sidebar and chat",
+    "Не встановлено: лише звичайний термінал": "Not installed: a plain terminal only",
+    "Завантаження файлів": "File upload",
+    "SFTP увімкнений": "SFTP is on",
+    "SFTP не знайдено в sshd_config": "SFTP not found in sshd_config",
+}
+
+
+def english(text):
+    if text in ENGLISH:
+        return ENGLISH[text]
+    head, colon, tail = text.partition(": ")
+    if colon and head in ENGLISH:
+        return ENGLISH[head] + ": " + ", ".join(ENGLISH.get(part, part) for part in tail.split(", "))
+    return text
+
+
 def doctor(arguments):
     data = report()
     if "--json" in arguments:
@@ -478,7 +541,7 @@ def doctor(arguments):
     newer = data["latest"] and newer_than(data["latest"], data["version"])
     print(f"baran {data['version']}" + (f" (newest {data['latest']})" if newer else ""))
     for item in data["checks"]:
-        print(("  ok   " if item["ok"] else "  --   ") + f"{item['title']}: {item['detail']}")
+        print(("  ok   " if item["ok"] else "  --   ") + f"{english(item['title'])}: {english(item['detail'])}")
     for item in data["integrations"]:
         print(f"  {item['state']:9} {item['name']}" + ("" if item["present"] else " (not found here)"))
     return 0

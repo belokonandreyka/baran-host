@@ -3,6 +3,11 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.26
+
+- Your own Antigravity status line no longer hides the Gemini quota from the app: `baran integrate antigravity` now keeps it and runs it inside ours, so the line looks the same and the quota is recorded. `--remove` puts your command back. Run the command once more, or tap Update in the app
+- `baran doctor` in a terminal is in English
+
 ## 0.3.25
 
 - A push when the Antigravity CLI (`agy`) asks a question: it runs no hook while a question waits, so the host now watches the conversation during a turn. Run `baran integrate antigravity` once more, or take the update the app offers

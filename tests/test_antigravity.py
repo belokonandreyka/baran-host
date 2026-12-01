@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -38,6 +39,19 @@ class StatusLineTest(unittest.TestCase):
         data = {"model": {"display_name": "Gemini"}}
         self.assertEqual(statusline.line(data, statusline.buckets(data)), "Gemini")
         self.assertEqual(statusline.line({}, {}), "")
+
+
+class WrapTest(unittest.TestCase):
+    def test_the_users_line_gets_the_input_and_the_quota_is_kept(self):
+        folder = tempfile.mkdtemp()
+        limits = os.path.join(folder, "usage-limits.json")
+        script = os.path.join(HERE, "antigravity-statusline.py")
+        code = f"import runpy,sys; sys.argv=[{script!r},'--wrap','python3 -c \\'import json,sys; print(\"mine \" + json.load(sys.stdin)[\"plan_tier\"])\\'']; " \
+               f"m=runpy.run_path({script!r}); m['main'].__globals__['LIMITS']={limits!r}; m['main'](sys.argv[2])"
+        done = subprocess.run([sys.executable, "-c", code], input=json.dumps(SAMPLE), capture_output=True, text=True)
+        self.assertEqual(done.stdout, "mine Google AI Pro\n", done.stderr)
+        with open(limits) as handle:
+            self.assertEqual(json.load(handle)["quota"]["gemini-weekly"]["remaining_fraction"], 0.5)
 
 
 class IntegrationTest(unittest.TestCase):
@@ -89,14 +103,27 @@ class IntegrationTest(unittest.TestCase):
         self.write({"statusLine": {"type": "command", "command": "/opt/bin/baran statusline antigravity"}})
         self.assertEqual(doctor.antigravity_state()["state"], "outdated")
 
-    def test_someone_elses_line_stays(self):
-        self.write({"statusLine": {"type": "command", "command": "my-line"}})
+    def test_someone_elses_line_is_wrapped_and_comes_back(self):
+        self.write({"statusLine": {"type": "command", "command": "my-line --flag 'a b'", "padding": 1}})
         doctor.integrate_antigravity(False)
+        line = self.read()["statusLine"]
+        self.assertEqual(line["command"], """/opt/bin/baran statusline antigravity --wrap 'my-line --flag '"'"'a b'"'"''""")
+        self.assertEqual(line["padding"], 1)
+        self.assertEqual(doctor.antigravity_state()["state"], "installed")
+        doctor.integrate_antigravity(False)
+        self.assertEqual(self.read()["statusLine"]["command"], line["command"])
         doctor.integrate_antigravity(True)
-        self.assertEqual(self.read()["statusLine"]["command"], "my-line")
+        self.assertEqual(self.read()["statusLine"], {"type": "command", "command": "my-line --flag 'a b'", "padding": 1})
         self.assertEqual(doctor.antigravity_state()["state"], "missing")
-        doctor.integrate_antigravity(False)
+
+    def test_a_line_left_alone_by_an_older_baran_is_partial(self):
+        self.write({"statusLine": {"type": "command", "command": "my-line"}})
+        os.makedirs(os.path.dirname(self.hooks), exist_ok=True)
+        with open(self.hooks, "w") as out:
+            json.dump({"baran": doctor.antigravity_hooks("/opt/bin/baran")}, out)
         self.assertEqual(doctor.antigravity_state()["state"], "partial")
+        doctor.integrate_antigravity(False)
+        self.assertEqual(doctor.antigravity_state()["state"], "installed")
 
     def test_a_line_from_another_install_is_outdated(self):
         self.write({"statusLine": {"type": "command", "command": "/old/baran statusline antigravity"}})

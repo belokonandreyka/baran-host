@@ -110,7 +110,9 @@ Codex runs hooks only with `hooks = true` under `[features]` in
 `baran integrate antigravity` adds `baran push antigravity-hook` for Stop,
 PermissionRequest, PreInvocation and PostInvocation as its own group `baran`
 in `~/.gemini/config/hooks.json`, beside the groups of other tools, and sets
-the status line that records the Gemini quota. `agy` runs no hook while a
+the status line that records the Gemini quota. A status line of your own stays:
+ours runs it, prints what it prints and only reads the quota on the way, and
+`--remove` puts your command back. `agy` runs no hook while a
 question of its waits, so during a turn a small watcher reads the
 conversation's transcript and sends the push once a question stands there.
 
@@ -131,7 +133,7 @@ Copy `extensions/baran-push.ts` to `~/.pi/agent/extensions/`.
 tools, herdr, SFTP), its version against the newest one, and the agent hooks.
 `baran integrate claude|codex|hermes|pi` sets the hooks up and `--remove` takes them out;
 `~/.claude/settings.json` is backed up to `settings.json.bak-baran` first, and
-another status line is left alone. The app runs both over SSH (long-press a
+another Claude Code status line is left alone. The app runs both over SSH (long-press a
 connection → Host status).
 
 ## Server view
