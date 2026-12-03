@@ -170,7 +170,7 @@ def quiet(kind):
     return values["quiet_subagents"] and nested()
 
 
-def send(title, body, only_always=False, kind=None, tool=None):
+def send(title, body, only_always=False, kind=None, tool=None, session_id=None, agent_id=None):
     """`only_always`: just the phones that asked to hear even while the Mac is in use.
     `kind` "ask": the agent waits for an answer, not just finished.
     `tool`: the tool whose permission is asked for, for `clear`."""
@@ -196,7 +196,7 @@ def send(title, body, only_always=False, kind=None, tool=None):
         if lost:
             gone.append(device["id"])
     if reached:
-        remember(title, tool, reached)
+        remember(title, tool, reached, session_id=session_id, agent_id=agent_id)
     direct = [d for d in devices if d.get("token") and not d.get("relay")]
     try:
         config = json.load(open(os.path.join(BASE, "apns.json"))) if direct else None
@@ -229,21 +229,23 @@ def send(title, body, only_always=False, kind=None, tool=None):
     return 1 if failed else 0
 
 
-def waiting_file(title):
+def waiting_file(title, session_id=None):
     """One per place a push came from: the herdr pane or herdr-core terminal
     the hook runs in, else the title ("Claude · folder")."""
     place = os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID")
     key = f"{os.environ.get('HERDR_SOCKET_PATH', '')}|{place}" if place else f"title|{title}"
+    if not place and session_id:
+        key += f"|session|{session_id}"
     return os.path.join(BASE, "waiting", hashlib.sha256(key.encode()).hexdigest()[:24])
 
 
-def remember(title, tool=None, devices=None):
+def remember(title, tool=None, devices=None, session_id=None, agent_id=None):
     """A push from here is on the phones until `clear` takes it off.
     `devices`: the ids of the phones it reached; only they are told to drop
     it. iOS delivers few silent pushes an hour, and one spent on a phone
     that shows nothing is one a real question may then go without."""
     try:
-        path = waiting_file(title)
+        path = waiting_file(title, session_id)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         try:
             earlier = json.load(open(path)).get("devices") or []
@@ -251,7 +253,8 @@ def remember(title, tool=None, devices=None):
             earlier = []
         reached = sorted(set(earlier) | set(devices or []))
         with open(path, "w") as out:
-            json.dump({"title": title, "tool": tool, "at": int(time.time()), "devices": reached}, out)
+            json.dump({"title": title, "tool": tool, "at": int(time.time()), "devices": reached,
+                       "session_id": session_id, "agent_id": agent_id}, out)
     except OSError:
         pass
 
@@ -270,15 +273,27 @@ def clear_relayed(device, title):
         input=json.dumps({"sealed": base64.b64encode(box).decode()}), capture_output=True, text=True)
 
 
-def clear(title, tool=None):
+def clear(title, tool=None, session_id=None, agent_id=None, match_agent=False):
     """The agent that pushed from here has its answer (answered at the
     computer or from one of the phones): the phones drop the notification.
     `tool`: the tool that just ran; a push that waits on another tool's
     permission stays."""
-    path = waiting_file(title)
+    path = waiting_file(title, session_id)
     try:
         waiting = json.load(open(path))
     except (OSError, ValueError):
+        if not session_id:
+            return 0
+        path = waiting_file(title)
+        try:
+            waiting = json.load(open(path))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(waiting, dict) or waiting.get("session_id"):
+            return 0
+    if not isinstance(waiting, dict):
+        return 0
+    if match_agent and (waiting.get("agent_id") or None) != (agent_id or None):
         return 0
     if tool and waiting.get("tool") and waiting["tool"] != tool:
         return 0
@@ -383,11 +398,22 @@ def codex_hook():
         event = json.load(sys.stdin)
     except ValueError:
         return 0
+    if not isinstance(event, dict):
+        return 0
     folder = os.path.basename(event.get("cwd") or "") or "Codex"
-    if event.get("hook_event_name") == "Stop":
+    title = f"Codex · {folder}"
+    name = event.get("hook_event_name")
+    session_id, agent_id = event.get("session_id"), event.get("agent_id")
+    if name in ("UserPromptSubmit", "PostToolUse"):
+        try:
+            return clear(title, tool=event.get("tool_name") if name == "PostToolUse" else None,
+                         session_id=session_id, agent_id=agent_id, match_agent=name == "PostToolUse")
+        except Exception:
+            return 0
+    if name == "Stop":
         said = event.get("last_assistant_message")
         body = excerpt(said) if isinstance(said, str) and said.strip() else "Finished and is waiting for you."
-        return notify(f"Codex · {folder}", body)
+        return send(title, body, only_always=at_the_mac(), session_id=session_id, agent_id=agent_id)
     if event.get("hook_event_name") == "PermissionRequest":
         tool = event.get("tool_input") or {}
         what = tool.get("command") if isinstance(tool, dict) else None
@@ -395,7 +421,8 @@ def codex_hook():
             what = " ".join(map(str, what))
         detail = excerpt(f"{event.get('tool_name') or ''} {what or ''}".strip(), 120)
         # It waits for an answer, so it goes out even while the Mac is in use (as Claude's does).
-        return send(f"Codex · {folder}", "Needs permission" + (f": {detail}" if detail else ""), kind="ask")
+        return send(title, "Needs permission" + (f": {detail}" if detail else ""), kind="ask",
+                    tool=event.get("tool_name"), session_id=session_id, agent_id=agent_id)
     return 0
 
 

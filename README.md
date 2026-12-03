@@ -103,9 +103,32 @@ push service as plain text.
 ### Codex
 
 `baran integrate codex` adds `baran push codex-hook` for Stop and
-PermissionRequest to `~/.codex/hooks.json`, after any hooks already there.
+PermissionRequest to `~/.codex/hooks.json`. New entries go after existing hooks;
+re-installing updates baran's entries in place, preserving hook trust positions.
+Each baran command has a 15-second timeout.
+It also clears delivered notifications on UserPromptSubmit (Codex 0.116.0+)
+and PostToolUse (0.117.0+), using the same pane or terminal as the send hook.
+Outside herdr, the notification title and Codex `session_id` identify it instead;
+notifications left by older baran versions still clear through their title key. Only phones that
+received the notification are told to clear it; older direct-APNs phones do
+not support clearing. Setup checks `codex --version` and quietly omits the new
+events on older versions. If the version is unknown, existing clear hooks are
+preserved and accepted by doctor instead of being removed. Run `baran integrate codex` again
+after upgrading; doctor marks an older hook setup as outdated.
 Codex runs hooks only with `hooks = true` under `[features]` in
 `~/.codex/config.toml`, and may ask to trust new ones.
+
+The event contracts come from Codex's tagged sources:
+[UserPromptSubmit in 0.116.0](https://github.com/openai/codex/blob/rust-v0.116.0/codex-rs/hooks/src/events/user_prompt_submit.rs)
+reads JSON on stdin with `hook_event_name`, `cwd`, `session_id`, `prompt` and
+other session metadata;
+[PostToolUse in 0.117.0](https://github.com/openai/codex/blob/rust-v0.117.0/codex-rs/hooks/src/events/post_tool_use.rs)
+also supplies `tool_name`, `tool_input`, `tool_response` and `tool_use_id`.
+The preceding release schemas lack each event. A completed tool clears only
+its own pending permission, with matching `agent_id` when present on either
+side, while a new prompt clears any notification from
+that pane. Codex 0.117.0's PostToolUse covers shell tools; later releases
+support more tools.
 
 `baran integrate antigravity` adds `baran push antigravity-hook` for Stop,
 PermissionRequest, PreInvocation and PostInvocation as its own group `baran`
@@ -120,8 +143,31 @@ conversation's transcript and sends the push once a question stands there.
 
 `baran integrate hermes` installs the `baran-push` plugin into
 `~/.hermes/plugins` and enables it. It pushes only from interactive (cli)
-sessions: the reply, an approval request, a clarifying question. Restart
-hermes sessions and the gateway to load it.
+sessions: the reply, an approval request, a clarifying question. It clears the
+notification at the next turn start (`pre_llm_call`), on the next API request
+after a pending `clarify` is answered (`pre_api_request`), and after an approval decision (`post_approval_response`,
+including denial). Send and clear commands run in order so a fast answer
+cannot clear before the notification is sent. The pane/terminal (or title
+outside herdr) identifies the notification, as for Codex. Gateway and scripted
+sessions do not clear interactive notifications.
+
+These hooks are documented in Hermes's
+[tagged hook guide at v2026.4.30](https://github.com/NousResearch/hermes-agent/blob/v2026.4.30/website/docs/user-guide/features/hooks.md).
+`pre_llm_call` supplies `session_id` and `platform` once per user turn;
+`pre_tool_call` sends the `clarify` notification; the next `pre_api_request`
+supplies `session_id` and `platform` and clears it (Hermes handles `clarify`
+directly, without `post_tool_call`);
+`post_approval_response` supplies `surface`, `session_key` and `choice`.
+The turn/tool hook names already exist in the
+[v2026.3.17 hook registry](https://github.com/NousResearch/hermes-agent/blob/v2026.3.17/hermes_cli/plugins.py).
+`pre_api_request` is present by v2026.4.23; older tool payloads lack
+`session_id`, so they may only clear at the next turn. The approval-response hook first appears in the v2026.4.30 tagged
+registry (absent in v2026.4.23); v2026.4.30 is the verified baseline for all
+three clearing paths. On older Hermes builds, optional
+answer hooks are registered only if listed in `VALID_HOOKS`; otherwise clear
+falls back to the existing turn-start hook. Re-run `baran integrate hermes`
+to update the plugin; doctor reports old plugin files as outdated. Restart
+Hermes sessions and the gateway to load it.
 
 ### pi
 

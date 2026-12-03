@@ -127,5 +127,149 @@ class CoreVersionTest(unittest.TestCase):
                         self.assertEqual(json.loads(output.getvalue())["hc_version"], core_version)
 
 
+class CodexIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.hooks = os.path.join(self.folder.name, "hooks.json")
+        self.config = os.path.join(self.folder.name, "config.toml")
+        for patch in (mock.patch.object(doctor, "CODEX_HOOKS", self.hooks),
+                      mock.patch.object(doctor, "CODEX_CONFIG", self.config),
+                      mock.patch.object(doctor, "command_path", return_value="/bin/baran"),
+                      mock.patch.object(doctor.shutil, "which", return_value="/bin/codex")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def cli(self, version):
+        return mock.patch.object(doctor.subprocess, "run", return_value=
+                                 subprocess.CompletedProcess([], 0, stdout="codex-cli " + version + "\n"))
+
+    def test_supported_events_follow_installed_cli_version(self):
+        for version, extra in (("0.115.0", []), ("0.116.0", ["UserPromptSubmit"]),
+                               ("0.117.0", ["UserPromptSubmit", "PostToolUse"]),
+                               ("0.167.2", ["UserPromptSubmit", "PostToolUse"]),
+                               ("0.117.0-alpha.1", []), ("unrecognized", [])):
+            with self.subTest(version=version), self.cli(version):
+                self.assertEqual(doctor.codex_events(), list(doctor.CODEX_EVENTS) + extra)
+        with mock.patch.object(doctor.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(doctor.codex_events(), list(doctor.CODEX_EVENTS))
+        with mock.patch.object(doctor.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 3)):
+            self.assertEqual(doctor.codex_events(), list(doctor.CODEX_EVENTS))
+        with mock.patch.object(doctor, "tool", return_value=None), \
+                mock.patch.object(doctor.subprocess, "run") as run:
+            self.assertEqual(doctor.codex_events(), list(doctor.CODEX_EVENTS))
+            run.assert_not_called()
+
+    def test_unknown_version_preserves_installed_clear_hooks(self):
+        with self.cli("0.167.2"):
+            doctor.integrate_codex(False)
+        installed = doctor.read_json(self.hooks)
+        for outcome in (self.cli("unrecognized"), self.cli("0.117.0-alpha.1"),
+                        mock.patch.object(doctor.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 3)),
+                        mock.patch.object(doctor, "tool", return_value=None)):
+            with outcome:
+                self.assertEqual(doctor.codex_state()["state"], "installed")
+                doctor.integrate_codex(False)
+                self.assertEqual(doctor.read_json(self.hooks), installed)
+
+    def test_codex_is_found_with_tool_helper(self):
+        with mock.patch.object(doctor, "tool", return_value="/opt/homebrew/bin/codex") as tool, self.cli("0.117.0"):
+            self.assertIn("PostToolUse", doctor.codex_events())
+            tool.assert_called_once_with("codex")
+
+    def test_reinstall_preserves_positions_and_foreign_hooks(self):
+        before = {"hooks": [{"type": "command", "command": "before"}]}
+        ours = {"hooks": [{"type": "command", "command": "/old/baran push codex-hook"}]}
+        after = {"hooks": [{"type": "command", "command": "after"}]}
+        with open(self.hooks, "w") as out:
+            json.dump({"hooks": {"Stop": [before, ours, after]}}, out)
+        with self.cli("0.117.0"):
+            doctor.integrate_codex(False)
+            installed = doctor.read_json(self.hooks)
+            doctor.integrate_codex(False)
+        self.assertEqual(doctor.read_json(self.hooks), installed)
+        entries = installed["hooks"]["Stop"]
+        self.assertEqual((entries[0], entries[2]), (before, after))
+        self.assertEqual(entries[1]["hooks"][0]["command"], "/bin/baran push codex-hook")
+        self.assertEqual(entries[1]["hooks"][0]["timeout"], 15)
+
+    def test_atomic_write_failure_preserves_original(self):
+        with open(self.hooks, "w") as out:
+            out.write("original")
+        with mock.patch.object(doctor.os, "replace", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                doctor.atomic_write(self.hooks, "replacement")
+        with open(self.hooks) as source:
+            self.assertEqual(source.read(), "original")
+        self.assertEqual(os.listdir(self.folder.name), ["hooks.json"])
+
+    def test_removal_keeps_other_commands_in_a_shared_entry(self):
+        other = {"type": "command", "command": "other-hook"}
+        with open(self.hooks, "w") as out:
+            json.dump({"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [
+                other, {"type": "command", "command": "/old/baran push codex-hook"}]}]}}, out)
+        doctor.integrate_codex(True)
+        self.assertEqual(doctor.read_json(self.hooks)["hooks"], {
+            "PostToolUse": [{"matcher": "Bash", "hooks": [other]}]})
+
+    def test_install_upgrade_doctor_reinstall_downgrade_remove(self):
+        other = {"hooks": [{"type": "command", "command": "other-hook"}]}
+        with open(self.hooks, "w") as out:
+            json.dump({"other": True, "hooks": {"Stop": [other], "UserPromptSubmit": [other]}}, out)
+        with self.cli("0.115.0"):
+            doctor.integrate_codex(False)
+            self.assertEqual(doctor.codex_state()["state"], "installed")
+        with self.cli("0.167.2"):
+            self.assertEqual(doctor.codex_state()["state"], "outdated")
+            doctor.integrate_codex(False)
+            installed = doctor.read_json(self.hooks)
+            self.assertEqual(doctor.codex_state()["state"], "installed")
+            doctor.integrate_codex(False)
+            self.assertEqual(doctor.read_json(self.hooks), installed)
+            self.assertTrue(installed["other"])
+            self.assertEqual(installed["hooks"]["Stop"][0], other)
+            self.assertEqual(installed["hooks"]["UserPromptSubmit"][0], other)
+            # Duplicate/misplaced hooks must not masquerade as a complete setup.
+            broken = json.loads(json.dumps(installed))
+            broken["hooks"]["PostToolUse"] = []
+            broken["hooks"]["Stop"].append(installed["hooks"]["UserPromptSubmit"][-1])
+            with open(self.hooks, "w") as out:
+                json.dump(broken, out)
+            self.assertEqual(doctor.codex_state()["state"], "outdated")
+            doctor.integrate_codex(False)
+            self.assertEqual(doctor.codex_state()["state"], "installed")
+        with self.cli("0.115.0"):
+            doctor.integrate_codex(False)
+            self.assertNotIn("PostToolUse", doctor.read_json(self.hooks)["hooks"])
+            self.assertEqual(doctor.read_json(self.hooks)["hooks"]["UserPromptSubmit"], [other])
+            self.assertEqual(doctor.codex_state()["state"], "installed")
+        with self.cli("0.167.2"):
+            doctor.integrate_codex(False)
+            doctor.integrate_codex(True)
+            self.assertEqual(doctor.codex_state()["state"], "missing")
+            self.assertEqual(doctor.read_json(self.hooks)["hooks"], {"Stop": [other], "UserPromptSubmit": [other]})
+
+
+class HermesIntegrationTest(unittest.TestCase):
+    def test_upgrade_and_reinstall_refresh_the_plugin_and_doctor(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(doctor, "HERMES_PLUGIN", folder), \
+                mock.patch.object(doctor, "hermes_cli", return_value="/bin/hermes"), \
+                mock.patch.object(doctor, "hermes_enabled", return_value=True), \
+                mock.patch.object(doctor, "command_path", return_value="/bin/baran"), \
+                mock.patch.object(doctor.subprocess, "run") as run:
+            with open(os.path.join(folder, "__init__.py"), "w") as out:
+                out.write("old plugin")
+            self.assertEqual(doctor.hermes_state()["state"], "outdated")
+            for _ in range(2):
+                doctor.integrate_hermes(False)
+                self.assertEqual(doctor.hermes_state()["state"], "installed")
+                with open(os.path.join(folder, "__init__.py")) as installed:
+                    text = installed.read()
+                self.assertIn('BARAN = "/bin/baran"', text)
+                self.assertIn("post_approval_response", text)
+            run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

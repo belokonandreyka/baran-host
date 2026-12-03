@@ -11,6 +11,7 @@ Installed by `baran integrate hermes`, which fills in the path below.
 """
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -19,18 +20,35 @@ import time
 BARAN = "@BARAN@"
 # Which surface each session runs on, from the turn that started it.
 _platforms = {}
+_task_sessions = {}
+_pending_clarify = set()
 _lock = threading.Lock()
 
 
-def _push(mode, title, body):
-    # Hermes waits for hooks; the push goes out on its own.
-    def run():
+_outgoing = queue.Queue()
+_worker = None
+
+
+def _deliver():
+    while True:
+        args = _outgoing.get()
         try:
-            subprocess.run([BARAN, "push", mode, title, body[:300]], stdout=subprocess.DEVNULL,
+            subprocess.run([BARAN, "push", *args], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=20, check=False)
         except Exception:
             pass
-    threading.Thread(target=run, daemon=True).start()
+        finally:
+            _outgoing.task_done()
+
+
+def _push(mode, title, body=None):
+    global _worker
+    # Keep send and clear in order even when the answer arrives during the send.
+    with _lock:
+        if _worker is None:
+            _worker = threading.Thread(target=_deliver, daemon=True)
+            _worker.start()
+        _outgoing.put([mode, title] + ([body[:300]] if body is not None else []))
 
 
 # Scripts and cron run Hermes without a terminal; only a person at one gets pushes.
@@ -62,14 +80,18 @@ def _title():
 
 def _session(primary="", kwargs=None):
     kwargs = kwargs or {}
-    return str(kwargs.get("session_id") or primary or kwargs.get("task_id") or "hermes")
+    task_id = kwargs.get("task_id")
+    return str(kwargs.get("session_id") or primary or _task_sessions.get(task_id) or task_id or "hermes")
 
 
 def on_pre_llm_call(session_id="", platform="", **kwargs):
     key = _session(session_id, kwargs)
     with _lock:
         _platforms[key] = platform if _INTERACTIVE else "script"
+        if _INTERACTIVE and platform == "cli":
+            _pending_clarify.discard(key)
     if _INTERACTIVE and platform == "cli":
+        _push("clear", _title())
         _note(key)
 
 
@@ -86,6 +108,8 @@ def on_pre_tool_call(tool_name="", args=None, **kwargs):
     if platform == "cli":
         question = (args or {}).get("question") if isinstance(args, dict) else ""
         _push("send", _title(), "Asks: " + question if question else "Has a question for you.")
+        with _lock:
+            _pending_clarify.add(_session(kwargs=kwargs))
 
 
 def on_pre_approval_request(command="", surface="", **kwargs):
@@ -93,8 +117,36 @@ def on_pre_approval_request(command="", surface="", **kwargs):
         _push("send", _title(), "Needs permission: " + command if command else "Needs permission.")
 
 
+def on_pre_api_request(session_id="", platform="", **kwargs):
+    key = _session(session_id, kwargs)
+    with _lock:
+        # Hermes 2026.4.30 passes only task_id to clarify's pre_tool_call.
+        if kwargs.get("task_id") and session_id:
+            _task_sessions[kwargs["task_id"]] = key
+        pending = key in _pending_clarify
+        interactive = platform == "cli" and _platforms.get(key) == "cli"
+        if _INTERACTIVE and interactive and pending:
+            _pending_clarify.discard(key)
+        else:
+            return
+    _push("clear", _title())
+
+
+def on_post_approval_response(surface="", **kwargs):
+    if _INTERACTIVE and surface == "cli":
+        _push("clear", _title())
+
+
 def register(ctx):
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("post_llm_call", on_post_llm_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("pre_approval_request", on_pre_approval_request)
+    try:
+        from hermes_cli.plugins import VALID_HOOKS
+    except ImportError:
+        return
+    for name, callback in (("pre_api_request", on_pre_api_request),
+                           ("post_approval_response", on_post_approval_response)):
+        if name in VALID_HOOKS:
+            ctx.register_hook(name, callback)

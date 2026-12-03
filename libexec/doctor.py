@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 import settings
@@ -28,6 +29,7 @@ ANTIGRAVITY_HOOKS = os.path.expanduser("~/.gemini/config/hooks.json")
 ANTIGRAVITY_EVENTS = ("Stop", "PermissionRequest", "PreInvocation", "PostInvocation")
 CODEX_CONFIG = os.path.expanduser("~/.codex/config.toml")
 CODEX_EVENTS = ("Stop", "PermissionRequest")
+CODEX_CLEAR_EVENTS = {"UserPromptSubmit": (0, 116, 0), "PostToolUse": (0, 117, 0)}
 # Stop: the reply. The others: Claude waits for you (a permission, a
 # question, a plan to approve).
 # UserPromptSubmit and PostToolUse: you answered, so the phones drop the push.
@@ -205,15 +207,37 @@ def codex_hooks_enabled():
     return False
 
 
+def codex_events():
+    """Unknown versions preserve clear events already installed on this host."""
+    events = list(CODEX_EVENTS)
+    hooks = (read_json(CODEX_HOOKS) or {}).get("hooks") or {}
+    existing = [event for event in CODEX_CLEAR_EVENTS if any(
+        "baran push codex-hook" in h.get("command", "")
+        for entry in hooks.get(event) or [] for h in entry.get("hooks") or [])]
+    cli = tool("codex")
+    if not cli:
+        return events + existing
+    try:
+        done = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=3)
+        found = re.fullmatch(r"codex-cli (\d+)\.(\d+)\.(\d+)\s*", done.stdout or "")
+        if done.returncode == 0 and found:
+            version = tuple(map(int, found.groups()))
+            return events + [event for event, minimum in CODEX_CLEAR_EVENTS.items() if version >= minimum]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return events + existing
+
+
 def codex_state():
-    present = bool(shutil.which("codex")) or os.path.isdir(os.path.expanduser("~/.codex"))
+    present = bool(tool("codex")) or os.path.isdir(os.path.expanduser("~/.codex"))
     hooks = (read_json(CODEX_HOOKS) or {}).get("hooks") or {}
     path = command_path()
-    ours = [h.get("command", "") for event in CODEX_EVENTS for entry in hooks.get(event) or []
+    events = codex_events()
+    ours = [(event, h.get("command", "")) for event in hooks for entry in hooks.get(event) or []
             for h in entry.get("hooks") or [] if "baran push codex-hook" in h.get("command", "")]
     if not ours:
         state = "missing"
-    elif len(ours) == len(CODEX_EVENTS) and all(c == f"{path} push codex-hook" for c in ours):
+    elif sorted(e for e, _ in ours) == sorted(events) and all(c == f"{path} push codex-hook" for _, c in ours):
         # Hooks in the file do nothing until the feature is on.
         state = "installed" if codex_hooks_enabled() else "partial"
     else:
@@ -243,6 +267,19 @@ def enable_codex_hooks():
         out.write("\n".join(lines).lstrip("\n") + "\n")
 
 
+def atomic_write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as out:
+            temporary = out.name
+            out.write(text)
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def integrate_codex(remove):
     data = read_json(CODEX_HOOKS)
     if data is None:
@@ -252,21 +289,27 @@ def integrate_codex(remove):
     else:
         shutil.copy(CODEX_HOOKS, CODEX_HOOKS + ".bak-baran")
     hooks = data.setdefault("hooks", {})
-    for event in CODEX_EVENTS:
-        # Ours goes last, so the trust Codex keeps for other hooks by their
-        # position stays valid.
-        entries = [e for e in hooks.get(event) or []
-                   if not any("baran push codex-hook" in h.get("command", "") for h in e.get("hooks") or [])]
-        if not remove:
-            entries.append({"hooks": [{"type": "command", "command": f"{command_path()} push codex-hook"}]})
+    supported = codex_events() if not remove else []
+    for event in (*CODEX_EVENTS, *CODEX_CLEAR_EVENTS):
+        # Codex trust includes entry positions, so update existing commands in place.
+        entries, installed = [], False
+        for entry in hooks.get(event) or []:
+            kept = []
+            for hook in entry.get("hooks") or []:
+                if "baran push codex-hook" not in hook.get("command", ""):
+                    kept.append(hook)
+                elif event in supported and not installed:
+                    kept.append({**hook, "command": f"{command_path()} push codex-hook", "timeout": 15})
+                    installed = True
+            if kept or not entry.get("hooks"):
+                entries.append({**entry, "hooks": kept})
+        if event in supported and not installed:
+            entries.append({"hooks": [{"type": "command", "command": f"{command_path()} push codex-hook", "timeout": 15}]})
         if entries:
             hooks[event] = entries
         else:
             hooks.pop(event, None)
-    os.makedirs(os.path.dirname(CODEX_HOOKS), exist_ok=True)
-    with open(CODEX_HOOKS, "w", encoding="utf-8") as out:
-        json.dump(data, out, indent=2, ensure_ascii=False)
-        out.write("\n")
+    atomic_write(CODEX_HOOKS, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     if not remove and not codex_hooks_enabled():
         enable_codex_hooks()
 
@@ -330,8 +373,7 @@ def integrate_hermes(remove):
         sys.exit("Hermes is not installed on this host")
     os.makedirs(HERMES_PLUGIN, exist_ok=True)
     for name, text in hermes_files().items():
-        with open(os.path.join(HERMES_PLUGIN, name), "w", encoding="utf-8") as out:
-            out.write(text)
+        atomic_write(os.path.join(HERMES_PLUGIN, name), text)
     if not hermes_enabled():
         done = subprocess.run([cli, "plugins", "enable", "baran-push"], capture_output=True, text=True, timeout=60)
         if done.returncode != 0:
