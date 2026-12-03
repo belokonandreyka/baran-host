@@ -102,7 +102,8 @@ class CoreVersionTest(unittest.TestCase):
         checks = [{"id": "herdr", "title": "herdr", "ok": True, "detail": "herdr", "fix": None}]
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(doctor, "latest", return_value=None))
-            stack.enter_context(mock.patch.object(doctor, "tool", return_value="/bin/hc"))
+            stack.enter_context(mock.patch.object(doctor, "tool", side_effect=
+                                                 lambda name: "/bin/hc" if name == "hc" else None))
             stack.enter_context(mock.patch.object(doctor, "checks", return_value=checks))
             for name in ["claude_state", "codex_state", "hermes_state", "pi_state", "antigravity_state"]:
                 stack.enter_context(mock.patch.object(doctor, name, return_value={}))
@@ -181,7 +182,8 @@ esac
         self.assertFalse(any(item["id"] == "tmux" for item in doctor.checks()))
 
     def test_versions_are_preserved_without_spurious_warnings(self):
-        for version in ["tmux 3.2a", "tmux next-3.5", "tmux master", "tmux 3.7b", "unrecognized"]:
+        for version in ["tmux 3.2a", "tmux next-3.5", "tmux master", "tmux 3.7b",
+                        "tmux openbsd-6.8", "tmux openbsd-7.4", "unrecognized"]:
             with self.subTest(version=version), mock.patch.dict(os.environ, {"TMUX_TEST_VERSION": version}):
                 status = doctor.tmux_status()
                 self.assertEqual(status["tmux_version"], version)
@@ -190,7 +192,9 @@ esac
                 self.assertNotIn("warning:", self.output())
 
     def test_old_version_warns_but_floor_does_not(self):
-        for version, warning in [("tmux 3.1c", True), ("tmux next-3.1", True), ("tmux 3.2", False)]:
+        for version, warning in [("tmux 3.1c", True), ("tmux next-3.1", True),
+                                 ("tmux 3.1-rc", True), ("tmux 3.1-rc2", True),
+                                 ("tmux 3.2-rc", False), ("tmux 3.2", False)]:
             with self.subTest(version=version), mock.patch.dict(os.environ, {"TMUX_TEST_VERSION": version}):
                 self.assertEqual(bool(doctor.tmux_status()["tmux_warning"]), warning)
                 self.assertEqual("warning: tmux 3.2 or newer is required for Baran terminal sessions" in self.output(),
@@ -229,12 +233,14 @@ esac
 
     def test_timeouts_and_missing_executable_are_unknown(self):
         for error in [subprocess.TimeoutExpired("tmux", 3), FileNotFoundError("tmux")]:
-            with self.subTest(error=error), mock.patch.object(doctor.subprocess, "run", side_effect=error):
+            with self.subTest(error=error), mock.patch.object(doctor.subprocess, "run", side_effect=error) as run:
                 status = doctor.tmux_status()
                 self.assertTrue(status["tmux_installed"])
                 self.assertIsNone(status["tmux_version"])
                 self.assertIsNone(status["tmux_server_running"])
                 self.assertIsNone(status["tmux_session_count"])
+                if isinstance(error, subprocess.TimeoutExpired):
+                    run.assert_called_once_with([self.binary, "-V"], capture_output=True, text=True, timeout=3)
 
     def test_tmux_is_found_in_extra_directory_with_minimal_path(self):
         directory = os.path.join(self.folder.name, ".local", "bin")
@@ -246,10 +252,12 @@ esac
     def test_tmux_only_summary_and_json_preserve_legacy_herdr_check(self):
         output = self.output()
         self.assertIn("Terminal sessions: available (tmux)", output)
-        self.assertIn("  --   herdr: Not installed: a plain terminal only", output)
-        self.assertIn("  ok   tmux: Terminal sessions", output)
+        self.assertIn("  --   herdr: Not installed: tmux sessions only", output)
+        self.assertNotIn("a plain terminal only", output)
+        self.assertNotIn("  ok   tmux:", output)
         data = json.loads(self.output(["--json"]))
         self.assertIsNone(data["hc_version"])
+        self.assertFalse(any(item["id"] == "tmux" for item in data["checks"]))
         self.assertIs(data["tmux_installed"], True)
         self.assertEqual(data["tmux_version"], "tmux 3.7b")
         self.assertIsNone(data["tmux_warning"])
@@ -274,6 +282,8 @@ esac
                 output = self.output()
                 self.assertIn("  ok   herdr: " + detail + "\n", output)
                 self.assertEqual("hc 0.1.23\n" in output, hc)
+                backends = (["herdr"] if herdr else []) + (["herdr-core"] if hc else []) + ["tmux"]
+                self.assertIn("Terminal sessions: available (" + ", ".join(backends) + ")\n", output)
 
 
 class CodexIntegrationTest(unittest.TestCase):

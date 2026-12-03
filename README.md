@@ -178,9 +178,13 @@ Copy `extensions/baran-push.ts` to `~/.pi/agent/extensions/`.
 `baran doctor` lists what works on this host (APNs key, registered phone, push
 tools, herdr, tmux, SFTP), its version against the newest one, and the agent hooks.
 A tmux-only host supports terminal sessions without herdr or herdr-core. Doctor
-reports the raw `tmux -V` version and warns below the supported floor of 3.2;
-newer tmux features are optional. It checks only the default socket, even when
-run inside another tmux server, and never starts a server or creates sessions.
+reports the raw `tmux -V` version and warns below the supported floor of 3.2,
+including release candidates; `openbsd-X.Y` versions get no warning because their
+version numbers do not map directly to upstream tmux. Newer tmux features are
+optional. It checks only the default socket (`$TMUX_TMPDIR/tmux-UID/default`, or
+`/tmp/tmux-UID/default`) of the SSH environment, which may differ from the user's
+interactive shell, even when run inside another tmux server. It never starts a
+server or creates sessions, but the probe may create the `tmux-UID` directory.
 No custom socket option or socket scanning is provided. JSON adds `tmux_installed`
 (boolean), `tmux_version` and `tmux_warning` (string or null),
 `tmux_server_running` (boolean or null), and `tmux_session_count` (integer or null).
