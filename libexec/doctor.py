@@ -39,6 +39,7 @@ BUNDLED_HERMES = os.path.join(ROOT, "extensions", "hermes", "baran-push")
 HERMES_HOME = os.path.expanduser("~/.hermes")
 HERMES_PLUGIN = os.path.join(HERMES_HOME, "plugins", "baran-push")
 LATEST = "https://baran.party/latest"
+HC_RECOMMENDED = "0.1.23"
 
 
 def version():
@@ -91,6 +92,11 @@ def read_json(path):
 
 # Checks
 
+def tool(name):
+    return shutil.which(name) or next((p for p in (os.path.expanduser("~/.local/bin/" + name), "/opt/homebrew/bin/" + name)
+                                      if os.path.exists(p)), None)
+
+
 def checks():
     found = []
 
@@ -123,9 +129,6 @@ def checks():
           "python3, openssl і curl з HTTP/2" if not tools and http2
           else "Бракує: " + ", ".join(tools + ([] if http2 else ["curl з HTTP/2"])))
 
-    def tool(name):
-        return shutil.which(name) or next((p for p in (os.path.expanduser("~/.local/bin/" + name), "/opt/homebrew/bin/" + name)
-                                          if os.path.exists(p)), None)
     herdr, hc = tool("herdr"), tool("hc")
     # herdr-core (hc) serves the app the same way: sessions, sidebar and chat.
     check("herdr", "herdr", herdr or hc,
@@ -483,11 +486,29 @@ def integrate_pi(remove):
     shutil.copy(BUNDLED_PI, target)
 
 
+def hc_version():
+    path = tool("hc")
+    if not path:
+        return None
+    try:
+        result = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=3)
+        if result.returncode != 0:
+            return None
+        tokens = result.stdout.split()
+        if len(tokens) < 2 or tokens[0] != "hc":
+            return None
+        found = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)", tokens[1])
+        return ".".join(str(int(part)) for part in found.groups()) if found else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 def report():
     current = version()
     newest = latest()
     return {
         "version": current,
+        "hc_version": hc_version(),
         "latest": newest,
         "install": install_kind(),
         "update_command": update_command(),
@@ -540,6 +561,11 @@ def doctor(arguments):
         return 0
     newer = data["latest"] and newer_than(data["latest"], data["version"])
     print(f"baran {data['version']}" + (f" (newest {data['latest']})" if newer else ""))
+    core_version = data.get("hc_version")
+    if tool("hc"):
+        print(f"hc {core_version}" if core_version else "hc version unknown")
+    if core_version and newer_than(HC_RECOMMENDED, core_version):
+        print(f"  warning: hc {HC_RECOMMENDED} is recommended for all features")
     for item in data["checks"]:
         print(("  ok   " if item["ok"] else "  --   ") + f"{english(item['title'])}: {english(item['detail'])}")
     for item in data["integrations"]:
