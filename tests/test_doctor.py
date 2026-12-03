@@ -127,6 +127,155 @@ class CoreVersionTest(unittest.TestCase):
                         self.assertEqual(json.loads(output.getvalue())["hc_version"], core_version)
 
 
+class TmuxDoctorTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.binary = os.path.join(self.folder.name, "tmux")
+        self.log = os.path.join(self.folder.name, "calls")
+        with open(self.binary, "w") as out:
+            out.write('''#!/bin/sh
+printf '%s\\n' "$*" >> "$TMUX_TEST_LOG"
+case "$*" in
+  -V) printf '%s\\n' "$TMUX_TEST_VERSION"; exit "${TMUX_TEST_VERSION_EXIT:-0}" ;;
+  '-L default list-sessions -F #{session_id}')
+    if [ "$TMUX_TEST_SERVER" = running ]; then
+      printf '$0\\n$1\\n'
+    else
+      printf '%s\\n' "${TMUX_TEST_ERROR:-no server running on /tmp/default}" >&2
+      exit 1
+    fi ;;
+  *) exit 99 ;;
+esac
+''')
+        os.chmod(self.binary, 0o755)
+        self.real_tool = doctor.tool
+        for patch in (mock.patch.dict(os.environ, {
+                "HOME": self.folder.name, "PATH": self.folder.name, "TMUX": "/tmp/other,123,0",
+                "TMUX_TEST_LOG": self.log, "TMUX_TEST_VERSION": "tmux 3.7b", "TMUX_TEST_SERVER": "stopped"}),
+                mock.patch.object(doctor, "tool", side_effect=lambda name: doctor.shutil.which(name)),
+                mock.patch.object(doctor, "latest", return_value=None),
+                mock.patch.object(doctor, "read_json", return_value=None),
+                mock.patch.object(doctor.settings, "load", return_value={})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name in ["claude_state", "codex_state", "hermes_state", "pi_state", "antigravity_state"]:
+            patch = mock.patch.object(doctor, name, return_value={"state": "missing", "name": name, "present": False})
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def output(self, arguments=()):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(doctor.doctor(list(arguments)), 0)
+        return output.getvalue()
+
+    def test_absent(self):
+        os.remove(self.binary)
+        status = doctor.tmux_status()
+        self.assertEqual(status, {"tmux_installed": False, "tmux_version": None, "tmux_warning": None,
+                                  "tmux_server_running": False, "tmux_session_count": 0})
+        self.assertFalse(os.path.exists(self.log))
+        self.assertNotIn("tmux version unknown", self.output())
+        # A missing tmux must not become a failed check: the app counts those as problems.
+        self.assertFalse(any(item["id"] == "tmux" for item in doctor.checks()))
+
+    def test_versions_are_preserved_without_spurious_warnings(self):
+        for version in ["tmux 3.2a", "tmux next-3.5", "tmux master", "tmux 3.7b", "unrecognized"]:
+            with self.subTest(version=version), mock.patch.dict(os.environ, {"TMUX_TEST_VERSION": version}):
+                status = doctor.tmux_status()
+                self.assertEqual(status["tmux_version"], version)
+                self.assertIsNone(status["tmux_warning"])
+                self.assertIn(version + "\n", self.output())
+                self.assertNotIn("warning:", self.output())
+
+    def test_old_version_warns_but_floor_does_not(self):
+        for version, warning in [("tmux 3.1c", True), ("tmux next-3.1", True), ("tmux 3.2", False)]:
+            with self.subTest(version=version), mock.patch.dict(os.environ, {"TMUX_TEST_VERSION": version}):
+                self.assertEqual(bool(doctor.tmux_status()["tmux_warning"]), warning)
+                self.assertEqual("warning: tmux 3.2 or newer is required for Baran terminal sessions" in self.output(),
+                                 warning)
+
+    def test_running_server_counts_sessions_and_uses_only_read_commands(self):
+        with mock.patch.dict(os.environ, {"TMUX_TEST_SERVER": "running"}):
+            status = doctor.tmux_status()
+        self.assertIs(status["tmux_server_running"], True)
+        self.assertEqual(status["tmux_session_count"], 2)
+        with open(self.log) as source:
+            self.assertEqual(source.read().splitlines(), ["-V", "-L default list-sessions -F #{session_id}"])
+
+    def test_no_server_is_normal_and_not_an_unknown_failure(self):
+        for error in ["no server running on /tmp/default", "error connecting to /tmp/default (No such file or directory)"]:
+            with self.subTest(error=error), mock.patch.dict(os.environ, {"TMUX_TEST_ERROR": error}):
+                status = doctor.tmux_status()
+                self.assertIs(status["tmux_server_running"], False)
+                self.assertEqual(status["tmux_session_count"], 0)
+                self.assertIn("  tmux default server: not running, sessions: 0", self.output())
+
+    def test_failed_probe_does_not_claim_no_server(self):
+        with mock.patch.dict(os.environ, {"TMUX_TEST_ERROR": "Permission denied"}):
+            status = doctor.tmux_status()
+            self.assertIsNone(status["tmux_server_running"])
+            self.assertIsNone(status["tmux_session_count"])
+            self.assertIn("  tmux default server: status unknown", self.output())
+
+    def test_failed_version_still_reports_installed_and_probes_server(self):
+        with mock.patch.dict(os.environ, {"TMUX_TEST_VERSION_EXIT": "1", "TMUX_TEST_SERVER": "running"}):
+            status = doctor.tmux_status()
+            self.assertTrue(status["tmux_installed"])
+            self.assertIsNone(status["tmux_version"])
+            self.assertTrue(status["tmux_server_running"])
+            self.assertIn("tmux version unknown", self.output())
+
+    def test_timeouts_and_missing_executable_are_unknown(self):
+        for error in [subprocess.TimeoutExpired("tmux", 3), FileNotFoundError("tmux")]:
+            with self.subTest(error=error), mock.patch.object(doctor.subprocess, "run", side_effect=error):
+                status = doctor.tmux_status()
+                self.assertTrue(status["tmux_installed"])
+                self.assertIsNone(status["tmux_version"])
+                self.assertIsNone(status["tmux_server_running"])
+                self.assertIsNone(status["tmux_session_count"])
+
+    def test_tmux_is_found_in_extra_directory_with_minimal_path(self):
+        directory = os.path.join(self.folder.name, ".local", "bin")
+        os.makedirs(directory)
+        os.rename(self.binary, os.path.join(directory, "tmux"))
+        with mock.patch.object(doctor, "tool", side_effect=self.real_tool):
+            self.assertEqual(doctor.tmux_status()["tmux_version"], "tmux 3.7b")
+
+    def test_tmux_only_summary_and_json_preserve_legacy_herdr_check(self):
+        output = self.output()
+        self.assertIn("Terminal sessions: available (tmux)", output)
+        self.assertIn("  --   herdr: Not installed: a plain terminal only", output)
+        self.assertIn("  ok   tmux: Terminal sessions", output)
+        data = json.loads(self.output(["--json"]))
+        self.assertIsNone(data["hc_version"])
+        self.assertIs(data["tmux_installed"], True)
+        self.assertEqual(data["tmux_version"], "tmux 3.7b")
+        self.assertIsNone(data["tmux_warning"])
+        self.assertIs(data["tmux_server_running"], False)
+        self.assertEqual(data["tmux_session_count"], 0)
+        self.assertEqual(next(item for item in data["checks"] if item["id"] == "herdr"), {
+            "id": "herdr", "title": "herdr", "ok": False,
+            "detail": "Не встановлено: лише звичайний термінал", "fix": "herdr"})
+        with mock.patch.dict(os.environ, {"TMUX_TEST_SERVER": "running"}):
+            data = json.loads(self.output(["--json"]))
+        self.assertIs(data["tmux_server_running"], True)
+        self.assertEqual(data["tmux_session_count"], 2)
+
+    def test_existing_herdr_and_core_lines_are_unchanged(self):
+        for herdr, hc, detail in [(True, False, "Sessions, sidebar and chat"),
+                                  (False, True, "herdr-core: terminals, sidebar and chat"),
+                                  (True, True, "Sessions, sidebar and chat; herdr-core too")]:
+            def tool(name):
+                return "/stub/" + name if (name == "herdr" and herdr) or (name == "hc" and hc) else doctor.shutil.which(name)
+            with self.subTest(herdr=herdr, hc=hc), mock.patch.object(doctor, "tool", side_effect=tool), \
+                    mock.patch.object(doctor, "hc_version", return_value="0.1.23" if hc else None):
+                output = self.output()
+                self.assertIn("  ok   herdr: " + detail + "\n", output)
+                self.assertEqual("hc 0.1.23\n" in output, hc)
+
+
 class CodexIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

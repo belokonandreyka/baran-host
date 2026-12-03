@@ -176,7 +176,15 @@ Copy `extensions/baran-push.ts` to `~/.pi/agent/extensions/`.
 ## Host status
 
 `baran doctor` lists what works on this host (APNs key, registered phone, push
-tools, herdr, SFTP), its version against the newest one, and the agent hooks.
+tools, herdr, tmux, SFTP), its version against the newest one, and the agent hooks.
+A tmux-only host supports terminal sessions without herdr or herdr-core. Doctor
+reports the raw `tmux -V` version and warns below the supported floor of 3.2;
+newer tmux features are optional. It checks only the default socket, even when
+run inside another tmux server, and never starts a server or creates sessions.
+No custom socket option or socket scanning is provided. JSON adds `tmux_installed`
+(boolean), `tmux_version` and `tmux_warning` (string or null),
+`tmux_server_running` (boolean or null), and `tmux_session_count` (integer or null).
+No server means false and zero sessions; a failed probe means null for both.
 `baran integrate claude|codex|hermes|pi` sets the hooks up and `--remove` takes them out;
 `~/.claude/settings.json` is backed up to `settings.json.bak-baran` first, and
 another Claude Code status line is left alone. The app runs both over SSH (long-press a

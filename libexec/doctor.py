@@ -133,10 +133,17 @@ def checks():
 
     herdr, hc = tool("herdr"), tool("hc")
     # herdr-core (hc) serves the app the same way: sessions, sidebar and chat.
+    tmux = tool("tmux")
+    # The herdr check keeps its meaning for released apps, which cannot use tmux; an app that can
+    # reads `tmux_installed` instead. A missing tmux is no check at all: every failed check counts
+    # as a problem in the app.
     check("herdr", "herdr", herdr or hc,
           "Сесії, сайдбар і чат; herdr-core теж" if herdr and hc else "Сесії, сайдбар і чат" if herdr
           else "herdr-core: термінали, сайдбар і чат" if hc else "Не встановлено: лише звичайний термінал",
           fix="herdr")
+
+    if tmux:
+        check("tmux", "tmux", True, "Термінальні сесії")
 
     sftp = False
     try:
@@ -545,12 +552,44 @@ def hc_version():
         return None
 
 
+def tmux_status():
+    path = tool("tmux")
+    status = {"tmux_installed": bool(path), "tmux_version": None, "tmux_warning": None,
+              "tmux_server_running": False, "tmux_session_count": 0}
+    if not path:
+        return status
+    try:
+        result = subprocess.run([path, "-V"], capture_output=True, text=True, timeout=3)
+        if result.returncode == 0:
+            status["tmux_version"] = result.stdout.strip() or None
+            found = re.fullmatch(r"tmux (?:next-)?(\d+)\.(\d+)[a-z]?", result.stdout.strip())
+            if found and tuple(map(int, found.groups())) < (3, 2):
+                status["tmux_warning"] = "tmux 3.2 or newer is required for Baran terminal sessions"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        # -L overrides an inherited TMUX socket; list-sessions never starts a server.
+        result = subprocess.run([path, "-L", "default", "list-sessions", "-F", "#{session_id}"],
+                                capture_output=True, text=True, timeout=3)
+        if result.returncode == 0:
+            status["tmux_server_running"] = True
+            status["tmux_session_count"] = len(result.stdout.splitlines())
+        elif not any(text in result.stderr for text in ("no server running", "No such file or directory")):
+            status["tmux_server_running"] = None
+            status["tmux_session_count"] = None
+    except (OSError, subprocess.SubprocessError):
+        status["tmux_server_running"] = None
+        status["tmux_session_count"] = None
+    return status
+
+
 def report():
     current = version()
     newest = latest()
     return {
         "version": current,
         "hc_version": hc_version(),
+        **tmux_status(),
         "latest": newest,
         "install": install_kind(),
         "update_command": update_command(),
@@ -581,6 +620,7 @@ ENGLISH = {
     "Сесії, сайдбар і чат": "Sessions, sidebar and chat",
     "herdr-core: термінали, сайдбар і чат": "herdr-core: terminals, sidebar and chat",
     "Не встановлено: лише звичайний термінал": "Not installed: a plain terminal only",
+    "Термінальні сесії": "Terminal sessions",
     "Завантаження файлів": "File upload",
     "SFTP увімкнений": "SFTP is on",
     "SFTP не знайдено в sshd_config": "SFTP not found in sshd_config",
@@ -608,6 +648,19 @@ def doctor(arguments):
         print(f"hc {core_version}" if core_version else "hc version unknown")
     if core_version and newer_than(HC_RECOMMENDED, core_version):
         print(f"  warning: hc {HC_RECOMMENDED} is recommended for all features")
+    if data.get("tmux_installed"):
+        print(data.get("tmux_version") or "tmux version unknown")
+        if data.get("tmux_warning"):
+            print("  warning: " + data["tmux_warning"])
+        running = data.get("tmux_server_running")
+        detail = (f"running, sessions: {data['tmux_session_count']}" if running
+                  else "not running, sessions: 0" if running is False else "status unknown")
+        print("  tmux default server: " + detail)
+    backends = ["herdr"] if tool("herdr") or tool("hc") else []
+    if data.get("tmux_installed"):
+        backends.append("tmux")
+    print("Terminal sessions: " + ("available (" + ", ".join(backends) + ")" if backends
+                                   else "plain terminal only; install herdr, herdr-core or tmux for sessions"))
     for item in data["checks"]:
         print(("  ok   " if item["ok"] else "  --   ") + f"{english(item['title'])}: {english(item['detail'])}")
     for item in data["integrations"]:
