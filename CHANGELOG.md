@@ -3,6 +3,13 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.27
+
+- The Claude limits catch up again after Anthropic refuses with "Too Many Requests": the host no longer asks on every look but waits 5, 10, 20, 40 minutes, then hourly (longer if the server says so), and keeps the last numbers meanwhile
+- The Copilot quotas of the month (chat, completions, premium requests) are recorded for the apps, with the GitHub CLI's login, at most every five minutes
+- A Codex or Hermes notification comes off the phones once you answer at the computer. Run `baran integrate codex` (or `hermes`) once more, or tap Update in the app
+- `baran doctor` shows the herdr-core (`hc`) version, warns when it is older than 0.1.23, and reports tmux
+
 ## 0.3.26
 
 - Your own Antigravity status line no longer hides the Gemini quota from the app: `baran integrate antigravity` now keeps it and runs it inside ours, so the line looks the same and the quota is recorded. `--remove` puts your command back. Run the command once more, or tap Update in the app
