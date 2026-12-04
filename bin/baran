@@ -49,9 +49,9 @@ def main():
     os.environ.setdefault("BARAN_BIN", os.path.abspath(called))
     rest = arguments if COMMANDS[arguments[0]] == "doctor.py" else arguments[1:]
     if arguments == ["statusline", "--refresh-if-stale"]:
-        # The app asks before it reads the limits: Codex and Antigravity too.
+        # The app asks before it reads the limits: Codex, Copilot and Antigravity too.
         import subprocess
-        for other in ("codex-usage.py", "antigravity-statusline.py"):
+        for other in ("codex-usage.py", "copilot-usage.py", "antigravity-statusline.py"):
             try:
                 subprocess.run([sys.executable, os.path.join(HERE, other), "--refresh-if-stale"],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)

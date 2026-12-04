@@ -23,7 +23,10 @@ you connect to and does three things:
   login Codex keeps in `~/.codex/auth.json` (only read, never renewed), and
   opens `agy` for a few seconds with nothing typed so that its status line
   runs once. Each at most every 5 to 10 minutes; taking the Antigravity
-  integration out stops its refreshes.
+  integration out stops its refreshes. Where the GitHub CLI is logged in, it
+  also asks GitHub for the Copilot quotas of the month (chat, completions,
+  premium requests) with `gh auth token`, and keeps them in
+  `~/.copilot/usage-limits.json`.
 
 Needs Python 3 and nothing else. macOS and Linux.
 
