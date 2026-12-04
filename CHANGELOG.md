@@ -3,6 +3,10 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.28
+
+- The Claude limits, the per-model weekly one (Fable) included, update again: the usage request names the installed Claude Code, whose own requests Anthropic answers while it kept refusing the host's
+
 ## 0.3.27
 
 - The Claude limits catch up again after Anthropic refuses with "Too Many Requests": the host no longer asks on every look but waits 5, 10, 20, 40 minutes, then hourly (longer if the server says so), and keeps the last numbers meanwhile

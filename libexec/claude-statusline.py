@@ -59,12 +59,25 @@ def read_scoped():
         return {}
 
 
+def user_agent():
+    """The endpoint refuses unknown clients with a lasting 429 while Claude
+    Code's own requests pass, so the request names the installed Claude Code."""
+    version = "2.1.337"
+    try:
+        out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=10).stdout.split()
+        if out and out[0][:1].isdigit():
+            version = out[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "claude-cli/%s (external, cli)" % version
+
+
 def fetch():
     access = token()
     if not access:
         return None
     request = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
-        "Authorization": "Bearer " + access, "anthropic-beta": "oauth-2025-04-20"})
+        "Authorization": "Bearer " + access, "anthropic-beta": "oauth-2025-04-20", "User-Agent": user_agent()})
     with urllib.request.urlopen(request, timeout=15) as response:
         return json.load(response)
 

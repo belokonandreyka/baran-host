@@ -78,6 +78,13 @@ class ClaudeUsageTest(unittest.TestCase):
         self.assertNotIn("retry_at", self.stored())
         self.assertNotIn("failures", self.stored())
 
+    def test_names_claude_code_as_the_client(self):
+        reply = mock.Mock(stdout="2.1.400 (Claude Code)\n")
+        with mock.patch.object(usage.subprocess, "run", return_value=reply):
+            self.assertEqual(usage.user_agent(), "claude-cli/2.1.400 (external, cli)")
+        with mock.patch.object(usage.subprocess, "run", side_effect=OSError):
+            self.assertTrue(usage.user_agent().startswith("claude-cli/2."))
+
     def test_no_login_keeps_the_file(self):
         with mock.patch.object(usage, "fetch", return_value=None):
             usage.refresh_if_stale(now=1000)
