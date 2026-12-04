@@ -14,10 +14,15 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 SCOPED = os.path.expanduser("~/.claude/usage-scoped.json")
 REFRESH_EVERY = 300
+# After a refusal (429 above all) the next try waits 5, 10, 20, 40, then 60
+# minutes, or longer when the server says so: asking on every look keeps the
+# limit tripped for days.
+BACKOFF_MAX = 3600
 PLAN_WINDOWS = {"session": "five_hour", "weekly_all": "seven_day"}
 
 
@@ -45,16 +50,59 @@ def token():
         return None
 
 
-def refresh():
-    """Fetches the per-model weekly limits. Returns what it stored, or None."""
+def read_scoped():
+    try:
+        with open(SCOPED) as handle:
+            stored = json.load(handle)
+        return stored if isinstance(stored, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def fetch():
     access = token()
     if not access:
         return None
     request = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
         "Authorization": "Bearer " + access, "anthropic-beta": "oauth-2025-04-20"})
     with urllib.request.urlopen(request, timeout=15) as response:
-        usage = json.load(response)
-    stored = {"scoped": [], "ts": time.time()}
+        return json.load(response)
+
+
+def retry_after(error):
+    try:
+        return max(0, float(error.headers.get("Retry-After")))
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def note_failure(error, now=None):
+    """Keeps the old numbers and says when to ask again."""
+    now = now or time.time()
+    stored = read_scoped()
+    failures = int(stored.get("failures") or 0) + 1
+    wait = min(BACKOFF_MAX, REFRESH_EVERY * 2 ** (failures - 1))
+    stored.update(failures=failures, retry_at=now + max(wait, retry_after(error)))
+    save(SCOPED, stored)
+
+
+def may_ask(now=None):
+    now = now or time.time()
+    stored = read_scoped()
+    return now >= (stored.get("retry_at") or 0) and now - (stored.get("tried") or 0) >= REFRESH_EVERY
+
+
+def refresh(now=None):
+    """Fetches the per-model weekly limits. Returns what it stored, or None."""
+    now = now or time.time()
+    try:
+        usage = fetch()
+    except Exception as error:
+        note_failure(error, now)
+        raise
+    if usage is None:
+        return None
+    stored = {"scoped": [], "ts": now, "tried": now}
     for limit in usage.get("limits") or []:
         if limit.get("percent") is None:
             continue
@@ -100,61 +148,79 @@ def refresh_in_gui():
 
 
 def stored_at():
+    return read_scoped().get("ts") or 0
+
+
+def mark_tried(now=None):
+    """Marked before asking: a refusal is not asked again on every look."""
+    stored = read_scoped()
+    stored["tried"] = now or time.time()
+    save(SCOPED, stored)
+
+
+def refresh_if_stale(now=None):
+    """For the phone and Mac apps, which read the files and want them fresh
+    even when no Claude Code status line has run for hours."""
+    now = now or time.time()
+    if now - stored_at() <= REFRESH_EVERY or not may_ask(now):
+        return
+    mark_tried(now)
+    manager = ""
+    if sys.platform == "darwin":
+        manager = subprocess.run(["launchctl", "managername"], capture_output=True, text=True).stdout.strip()
     try:
-        return json.load(open(SCOPED)).get("ts") or 0
-    except (OSError, ValueError):
-        return 0
-
-
-if sys.argv[1:2] == ["--refresh-if-stale"]:
-    # For the phone app, which reads the files over SSH and wants them fresh
-    # even when no Claude Code status line has run for hours.
-    if time.time() - stored_at() > REFRESH_EVERY:
-        manager = ""
-        if sys.platform == "darwin":
-            manager = subprocess.run(["launchctl", "managername"], capture_output=True, text=True).stdout.strip()
-        try:
-            if sys.platform == "darwin" and manager != "Aqua":
-                refresh_in_gui()
-            else:
-                refresh()
-        except Exception as error:
-            print(f"refresh failed: {error}", file=sys.stderr)
-    sys.exit(0)
-
-if sys.argv[1:2] == ["--refresh"]:
-    try:
-        print(json.dumps(refresh()))
+        if sys.platform == "darwin" and manager != "Aqua":
+            refresh_in_gui()
+        else:
+            refresh(now)
     except Exception as error:
         print(f"refresh failed: {error}", file=sys.stderr)
-        sys.exit(1)
-    sys.exit(0)
 
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    data = {}
 
-limits = data.get("rate_limits") or {}
-windows = {k: limits.get(k) for k in ("five_hour", "seven_day") if limits.get(k)}
-if windows:
-    save(os.path.expanduser("~/.claude/usage-limits.json"), {**windows, "ts": time.time()})
-    try:
-        stale = time.time() - os.path.getmtime(SCOPED) > REFRESH_EVERY
-    except OSError:
-        stale = True
-    if stale:
-        # Touch first, so that a failing refresh is not retried on every redraw.
+def main():
+    if sys.argv[1:2] == ["--refresh-if-stale"]:
+        refresh_if_stale()
+        sys.exit(0)
+    if sys.argv[1:2] == ["--refresh"]:
         try:
-            os.utime(SCOPED) if os.path.exists(SCOPED) else save(SCOPED, {"scoped": [], "ts": 0})
-            subprocess.Popen([sys.executable, os.path.realpath(__file__), "--refresh"], start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+            print(json.dumps(refresh()))
+        except Exception as error:
+            print(f"refresh failed: {error}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+    statusline()
 
-parts = [(data.get("model") or {}).get("display_name") or ""]
-for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-    used = (windows.get(key) or {}).get("used_percentage")
-    if used is not None:
-        parts.append(f"{label} {round(used)}%")
-print(" · ".join(p for p in parts if p))
+
+def statusline():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        data = {}
+
+    limits = data.get("rate_limits") or {}
+    windows = {k: limits.get(k) for k in ("five_hour", "seven_day") if limits.get(k)}
+    if windows:
+        save(os.path.expanduser("~/.claude/usage-limits.json"), {**windows, "ts": time.time()})
+        try:
+            stale = time.time() - os.path.getmtime(SCOPED) > REFRESH_EVERY
+        except OSError:
+            stale = True
+        if stale and may_ask():
+            # Touch first, so that a failing refresh is not retried on every redraw.
+            try:
+                os.utime(SCOPED) if os.path.exists(SCOPED) else save(SCOPED, {"scoped": [], "ts": 0})
+                subprocess.Popen([sys.executable, os.path.realpath(__file__), "--refresh"], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+    parts = [(data.get("model") or {}).get("display_name") or ""]
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        used = (windows.get(key) or {}).get("used_percentage")
+        if used is not None:
+            parts.append(f"{label} {round(used)}%")
+    print(" · ".join(p for p in parts if p))
+
+
+if __name__ == "__main__":
+    main()
