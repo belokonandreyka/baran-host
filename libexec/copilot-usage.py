@@ -3,10 +3,12 @@
 
 GitHub Copilot keeps the plan's monthly quotas (chat, completions, premium
 requests) on GitHub alone. `--refresh-if-stale` asks GitHub for them, the
-way the editors do, with the login the GitHub CLI already has
-(`gh auth token`), at most every five minutes. The login is only read.
-Without `gh`, without a login or without Copilot on the account the file
-gets no numbers.
+way the editors do, at most every five minutes. On a Mac it first uses the
+token pi's Copilot footer keeps in the Keychain (service
+`github-copilot-token`), which belongs to the account whose Copilot pi
+actually uses; otherwise the login the GitHub CLI already has
+(`gh auth token`). Either is only read. Without either, or without Copilot
+on the account, the file gets no numbers.
 """
 import datetime
 import json
@@ -20,6 +22,7 @@ import urllib.request
 LIMITS = os.path.expanduser("~/.copilot/usage-limits.json")
 URL = "https://api.github.com/copilot_internal/user"
 REFRESH_EVERY = 300
+KEYCHAIN_SERVICE = "github-copilot-token"
 
 
 def read(path):
@@ -46,8 +49,27 @@ def gh():
         [os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")]))
 
 
+def keychain(reveal=False):
+    """pi's Copilot token in the macOS Keychain: whether it is there, or with
+    `reveal` its value. False/None elsewhere or when it is missing."""
+    if sys.platform != "darwin":
+        return None if reveal else False
+    command = ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE] + (["-w"] if reveal else [])
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None if reveal else False
+    if reveal:
+        return (done.stdout.strip() or None) if done.returncode == 0 else None
+    return done.returncode == 0
+
+
 def token():
-    """The GitHub CLI's login for github.com, or None."""
+    """pi's Copilot token from the Keychain, else the GitHub CLI's login for
+    github.com, or None."""
+    found = keychain(reveal=True)
+    if found:
+        return found
     binary = gh()
     if not binary:
         return None
@@ -132,7 +154,7 @@ def refresh_in_gui():
 
 def refresh_if_stale(now=None):
     now = now or time.time()
-    if not gh() or now - (read(LIMITS).get("tried") or 0) < REFRESH_EVERY:
+    if now - (read(LIMITS).get("tried") or 0) < REFRESH_EVERY or not (gh() or keychain()):
         return
     manager = ""
     if sys.platform == "darwin":

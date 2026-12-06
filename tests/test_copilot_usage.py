@@ -29,10 +29,13 @@ PAID = {"login": "someone", "copilot_plan": "individual", "quota_reset_date_utc"
 RESETS = 1798761600
 
 
+KEYCHAIN = usage.keychain
+
+
 class CopilotUsageTest(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(tempfile.mkdtemp(), ".copilot", "usage-limits.json")
-        for name, value in (("LIMITS", self.path), ("gh", lambda: "/usr/bin/gh")):
+        for name, value in (("LIMITS", self.path), ("gh", lambda: "/usr/bin/gh"), ("keychain", lambda reveal=False: None if reveal else False)):
             patch = mock.patch.object(usage, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -96,6 +99,25 @@ class CopilotUsageTest(unittest.TestCase):
             usage.refresh_if_stale(now=1000)
         fetch.assert_not_called()
         self.assertFalse(os.path.exists(self.path))
+
+    def test_pi_keychain_token_comes_before_the_gh_login(self):
+        with mock.patch.object(usage, "keychain", lambda reveal=False: "pi-token" if reveal else True):
+            self.assertEqual(usage.token(), "pi-token")
+        self.run.return_value = mock.Mock(stdout="gh-token\n")
+        self.assertEqual(usage.token(), "gh-token")
+
+    def test_the_keychain_token_alone_is_enough_to_ask(self):
+        with mock.patch.object(usage, "gh", lambda: None), \
+                mock.patch.object(usage, "keychain", lambda reveal=False: "pi-token" if reveal else True), \
+                mock.patch.object(usage, "fetch", return_value=PAID) as fetch:
+            usage.refresh_if_stale(now=1000)
+        fetch.assert_called_once()
+        self.assertEqual(self.stored()["windows"][0]["name"], "premium_interactions")
+
+    def test_keychain_is_asked_only_on_a_mac(self):
+        with mock.patch.object(usage.sys, "platform", "linux"):
+            self.assertFalse(KEYCHAIN())
+            self.assertIsNone(KEYCHAIN(reveal=True))
 
     def test_over_ssh_on_a_mac_the_login_session_asks(self):
         self.run.return_value = mock.Mock(stdout="Background\n")

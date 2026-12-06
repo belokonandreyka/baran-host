@@ -25,8 +25,9 @@ you connect to and does three things:
   runs once. Each at most every 5 to 10 minutes; taking the Antigravity
   integration out stops its refreshes. Where the GitHub CLI is logged in, it
   also asks GitHub for the Copilot quotas of the month (chat, completions,
-  premium requests) with `gh auth token`, and keeps them in
-  `~/.copilot/usage-limits.json`.
+  premium requests), on a Mac with the token pi keeps in the Keychain
+  (service `github-copilot-token`) if there is one, else with
+  `gh auth token`, and keeps them in `~/.copilot/usage-limits.json`.
 
 Needs Python 3 and nothing else. macOS and Linux.
 

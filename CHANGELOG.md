@@ -3,6 +3,10 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.29
+
+- The Copilot quota shows the premium requests of the Copilot that pi uses: on a Mac the host now asks with the token pi keeps in the Keychain (`github-copilot-token`) and falls back to the GitHub CLI's login
+
 ## 0.3.28
 
 - The Claude limits, the per-model weekly one (Fable) included, update again: the usage request names the installed Claude Code, whose own requests Anthropic answers while it kept refusing the host's
