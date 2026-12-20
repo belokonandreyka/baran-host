@@ -3,6 +3,10 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.30
+
+- The Antigravity (`agy`) status line shows how full the conversation is, as `agy` counts it: `Gemini Neon (High) · ctx 15% · 5h 3% · 7d 1%`. the share is `agy`'s own, which it counts against 512k tokens rather than the 1M window it names
+
 ## 0.3.29
 
 - The Copilot quota shows the premium requests of the Copilot that pi uses: on a Mac the host now asks with the token pi keeps in the Keychain (`github-copilot-token`) and falls back to the GitHub CLI's login

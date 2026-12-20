@@ -40,6 +40,15 @@ class StatusLineTest(unittest.TestCase):
         self.assertEqual(statusline.line(data, statusline.buckets(data)), "Gemini")
         self.assertEqual(statusline.line({}, {}), "")
 
+    def test_the_line_shows_how_full_the_context_is(self):
+        data = dict(SAMPLE, context_window={"total_input_tokens": 76860, "context_window_size": 1048576,
+                                            "used_percentage": 7.33, "current_usage": None})
+        self.assertEqual(statusline.line(data, statusline.buckets(data)),
+                         "Gemini 4 Neon (High) · ctx 7% · 5h 4% · 7d 50%")
+        data["context_window"] = {"total_input_tokens": 262144, "context_window_size": 1048576}
+        self.assertEqual(statusline.context(data), "ctx 25%")
+        self.assertEqual(statusline.context({"context_window": {"context_window_size": 0, "used_percentage": 0}}), "")
+
 
 class WrapTest(unittest.TestCase):
     def test_the_users_line_gets_the_input_and_the_quota_is_kept(self):

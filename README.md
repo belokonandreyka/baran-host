@@ -16,8 +16,9 @@ you connect to and does three things:
   limits, so the app can show them. Every five minutes it also asks Anthropic
   for the per-model weekly limits (Fable), using Claude Code's own login.
 - `baran statusline antigravity` does the same for the Antigravity CLI
-  (`agy`): a status line that records the Gemini quota of your plan
-  (`baran integrate antigravity` sets it up).
+  (`agy`): a status line that records the Gemini quota of your plan and shows
+  the model, how full the conversation is (`ctx`, as `agy` counts it) and the
+  quota used (`baran integrate antigravity` sets it up).
 - When the app looks at the usage, the host brings the numbers up to date
   without the CLIs running: it asks ChatGPT for the Codex limits with the
   login Codex keeps in `~/.codex/auth.json` (only read, never renewed), and

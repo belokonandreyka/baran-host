@@ -4,7 +4,8 @@
 Antigravity (`agy`) hands the plan quota (5 hours, a week) only to the status
 line command, so this is where the phone app gets it from. Each redraw's
 quota goes to ~/.gemini/antigravity-cli/usage-limits.json; the line printed
-is the model and how much of each Gemini window is used.
+is the model, how full the conversation is and how much of each Gemini
+window is used.
 
 Set up by `baran integrate antigravity`, or by hand in
 ~/.gemini/antigravity-cli/settings.json:
@@ -37,8 +38,27 @@ def buckets(data):
     return kept
 
 
+def context(data):
+    """How full the model's window is, as Antigravity reports it: "ctx 8%"."""
+    window = data.get("context_window")
+    if not isinstance(window, dict):
+        return ""
+    size = window.get("context_window_size")
+    if not isinstance(size, (int, float)) or size <= 0:
+        return ""                    # the first redraw, before a model is known
+    # Antigravity's own share: it counts against 512k, not the 1M it names.
+    # Seen on agy 1.6.1.
+    used = window.get("used_percentage")
+    if not isinstance(used, (int, float)) or isinstance(used, bool):
+        tokens = window.get("total_input_tokens")
+        if not isinstance(tokens, (int, float)):
+            return ""
+        used = tokens / size * 100
+    return f"ctx {round(used)}%"
+
+
 def line(data, quota):
-    parts = [(data.get("model") or {}).get("display_name") or ""]
+    parts = [(data.get("model") or {}).get("display_name") or "", context(data)]
     for name, label in WINDOWS:
         if name in quota:
             parts.append(f"{label} {round((1 - quota[name]['remaining_fraction']) * 100)}%")
