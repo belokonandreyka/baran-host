@@ -194,6 +194,20 @@ No custom socket option or socket scanning is provided. JSON adds `tmux_installe
 (boolean), `tmux_version` and `tmux_warning` (string or null),
 `tmux_server_running` (boolean or null), and `tmux_session_count` (integer or null).
 No server means false and zero sessions; a failed probe means null for both.
+
+On a host with opencode, doctor names its version (`opencode --version`), the
+state of its background service and whether herdr's own plugin for opencode
+is set up (`herdr integration install opencode`; it tells herdr which session
+a pane shows). The service state comes from the file the service registers
+itself in (`~/.local/state/opencode/service.json`): only the version and the
+pid are read, the password in that file is never printed, and nothing is
+asked of the service, so doctor cannot start it. JSON adds `opencode_version`
+(string or null), `opencode_service` (`none`: no file; `running`: 2.x and its
+process lives; `stale`: the process is gone; `unsupported`: 1.x, another major
+version or an unreadable file), `opencode_service_version` (string or null)
+and `opencode_herdr_plugin` (`installed`, `outdated`: set up for opencode 1.x
+only, or `missing`).
+
 `baran integrate claude|codex|hermes|pi` sets the hooks up and `--remove` takes them out;
 `~/.claude/settings.json` is backed up to `settings.json.bak-baran` first, and
 another Claude Code status line is left alone. The app runs both over SSH (long-press a

@@ -129,8 +129,8 @@ def send_relayed(device, title, body, kind=None):
 
 
 # An agent's own process, by its command line: `claude`, `codex`, `pi`,
-# `hermes`, or node/python running one of them.
-AGENT = re.compile(r"(^|[\s/])(claude|codex|pi|hermes)(\s|$)")
+# `hermes`, `opencode`, or node/python running one of them.
+AGENT = re.compile(r"(^|[\s/])(claude|codex|pi|hermes|opencode)(\s|$)")
 
 
 def ancestors(pid=None):

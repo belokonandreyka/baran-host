@@ -54,6 +54,8 @@ class QuietTest(HostDir):
         self.assertTrue(push.nested(["sh -c baran push claude-hook", "claude -p fix it",
                                      "bash -c claude -p fix it", "node /opt/homebrew/bin/pi", "-zsh"]))
         self.assertFalse(push.nested(["codex", "node /Users/a/pi-harness/run.js"]))
+        self.assertFalse(push.nested(["/Users/a/.opencode/bin/opencode -s ses_1", "-zsh", "herdr server"]))
+        self.assertTrue(push.nested(["claude -p fix it", "/bin/sh -c claude", "opencode serve --service"]))
 
     def test_subagents_quiet_by_default_questions_never(self):
         nested = ["claude", "node /usr/local/bin/pi"]

@@ -88,7 +88,7 @@ def read_json(path):
     try:
         with open(path, encoding="utf-8") as handle:
             return json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -381,6 +381,86 @@ def integrate_hermes(remove):
             sys.exit((done.stderr or done.stdout).strip() or "hermes plugins enable failed")
 
 
+def opencode_config():
+    """opencode's own config folder, found the way opencode 2.x finds it."""
+    return os.environ.get("OPENCODE_CONFIG_DIR") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "opencode")
+
+
+def opencode_cli():
+    return tool("opencode") or next(
+        (p for p in (os.path.expanduser("~/.opencode/bin/opencode"),) if os.path.exists(p)), None)
+
+
+def opencode_version():
+    """`opencode --version` prints the version and exits; it starts no service."""
+    cli = opencode_cli()
+    if not cli:
+        return None
+    try:
+        done = subprocess.run([cli, "--version"], capture_output=True, text=True, errors="replace",
+                              timeout=5, stdin=subprocess.DEVNULL)
+        found = re.fullmatch(r"(?:opencode\s+)?v?(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)\s*", done.stdout or "")
+        return found.group(1) if done.returncode == 0 and found else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def opencode_service():
+    """(state, version) of opencode's background service, from the file it
+    registers itself in. Only the version and the pid are taken from it: the
+    password in the same file is never kept, and nothing is asked of the
+    service, so nothing can start it.
+    none: no file. running: 2.x and its process lives. stale: the process is
+    gone. unsupported: 1.x, another major version or a file that names none."""
+    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                        "opencode", "service.json")
+    if not os.path.exists(path):
+        return "none", None
+    info = read_json(path)
+    info = info if isinstance(info, dict) else {}
+    version, pid = info.get("version"), info.get("pid")
+    # Only something shaped like a version is repeated: the file also holds the password.
+    version = version.lstrip("v") if isinstance(version, str) and re.fullmatch(
+        r"v?\d{1,9}(\.\d{1,9}){1,2}([-+.][0-9A-Za-z.]{1,20})?", version) else None
+    major = re.match(r"(\d+)\.", version or "")
+    if not major or int(major.group(1)) != 2 or type(pid) is not int or pid <= 1:
+        return "unsupported", version or None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "stale", version
+    except OverflowError:
+        return "unsupported", version
+    except OSError:
+        pass  # someone else's process: it lives
+    return "running", version
+
+
+def opencode_herdr_plugin():
+    """herdr's own plugin (`herdr integration install opencode`) tells herdr
+    which opencode session a pane shows. For opencode 2.x it is the folder
+    herdr-opencode, named in cli.json; installed before opencode 2.x first
+    ran, herdr sets up the 1.x files only: "outdated"."""
+    folder = opencode_config()
+    try:
+        listed = "herdr-opencode" in open(os.path.join(folder, "cli.json"), encoding="utf-8",
+                                           errors="replace").read()
+    except OSError:
+        listed = False
+    if listed and os.path.exists(os.path.join(folder, "herdr-opencode", "tui.js")):
+        return "installed"
+    older = (os.path.join(folder, "plugins", "herdr-agent-state.js"), os.path.join(folder, "herdr-tui-session.js"),
+             os.path.join(folder, "herdr-opencode", "tui.js"))
+    return "outdated" if any(os.path.exists(path) for path in older) else "missing"
+
+
+def opencode_status():
+    state, version = opencode_service()
+    return {"opencode_version": opencode_version(), "opencode_service": state,
+            "opencode_service_version": version, "opencode_herdr_plugin": opencode_herdr_plugin()}
+
+
 def pi_state():
     present = bool(shutil.which("pi")) or os.path.isdir(os.path.expanduser("~/.pi"))
     target = os.path.join(PI_EXTENSIONS, "baran-push.ts")
@@ -588,6 +668,7 @@ def report():
         "version": current,
         "hc_version": hc_version(),
         **tmux_status(),
+        **opencode_status(),
         "latest": newest,
         "install": install_kind(),
         "update_command": update_command(),
@@ -633,6 +714,31 @@ def english(text):
     return text
 
 
+def opencode_lines(data):
+    """The terminal's lines about opencode; none on a host without it."""
+    version, service = data.get("opencode_version"), data.get("opencode_service")
+    plugin = data.get("opencode_herdr_plugin")
+    if not version and service in (None, "none") and plugin in (None, "missing") and not opencode_cli():
+        return []
+    lines = [f"opencode {version}" if version else "opencode version unknown"]
+    if version and not version.startswith("2."):
+        lines.append("  warning: opencode 2.x is required for the Baran chat")
+    named = f" ({data['opencode_service_version']})" if data.get("opencode_service_version") else ""
+    lines.append("  opencode service: " + {
+        "none": "no service file; opencode 2.x starts it when it runs",
+        "running": "running" + named,
+        "stale": "not running; the service file is left from a stopped one" + named,
+        "unsupported": "version 1.x or unknown" + named + "; opencode 2.x is required",
+    }.get(service, "status unknown"))
+    lines.append("  herdr plugin for opencode: " + {
+        "installed": "installed",
+        "outdated": "set up for opencode 1.x only; run `herdr integration install opencode` again",
+        "missing": "not installed; run `herdr integration install opencode`" if tool("herdr")
+        else "not installed (no herdr here)",
+    }.get(plugin, "status unknown"))
+    return lines
+
+
 def doctor(arguments):
     data = report()
     if "--json" in arguments:
@@ -653,6 +759,8 @@ def doctor(arguments):
         detail = (f"running, sessions: {data['tmux_session_count']}" if running
                   else "not running, sessions: 0" if running is False else "status unknown")
         print("  tmux default server: " + detail)
+    for line in opencode_lines(data):
+        print(line)
     backends = [title for name, title in (("herdr", "herdr"), ("hc", "herdr-core")) if tool(name)]
     if data.get("tmux_installed"):
         backends.append("tmux")
