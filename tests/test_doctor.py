@@ -430,5 +430,147 @@ class HermesIntegrationTest(unittest.TestCase):
             run.assert_not_called()
 
 
+class OpencodeTest(unittest.TestCase):
+    PASSWORD = "s3cret-service-PASSWORD"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        home = self.folder.name
+        self.config = os.path.join(home, ".config", "opencode")
+        self.state = os.path.join(home, ".local", "state", "opencode")
+        self.binary = os.path.join(home, "bin", "opencode")
+        self.log = os.path.join(home, "calls")
+        os.makedirs(os.path.dirname(self.binary))
+        environment = {name: value for name, value in os.environ.items()
+                       if name not in ("OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+        for patch in (mock.patch.dict(os.environ, {**environment, "HOME": home, "OPENCODE_TEST_LOG": self.log,
+                                                   "OPENCODE_TEST_VERSION": "opencode v2.6.7"}, clear=True),
+                      mock.patch.object(doctor, "tool", side_effect=lambda name:
+                                        self.binary if name == "opencode" and os.path.exists(self.binary) else None),
+                      mock.patch.object(doctor, "latest", return_value=None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def install_cli(self):
+        with open(self.binary, "w") as out:
+            out.write('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$OPENCODE_TEST_LOG"\n'
+                      '[ "$*" = --version ] || exit 99\nprintf \'%s\\n\' "$OPENCODE_TEST_VERSION"\n')
+        os.chmod(self.binary, 0o755)
+
+    def service(self, **fields):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "service.json"), "w") as out:
+            json.dump({"id": "x", "url": "http://127.0.0.1:49374", "password": self.PASSWORD, **fields}, out)
+
+    def write(self, relative, text=""):
+        path = os.path.join(self.config, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as out:
+            out.write(text)
+        return path
+
+    def output(self, arguments=()):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(doctor.doctor(list(arguments)), 0)
+        return output.getvalue()
+
+    def test_a_host_without_opencode_has_no_lines_and_gets_no_folders(self):
+        self.assertEqual(doctor.opencode_status(), {
+            "opencode_version": None, "opencode_service": "none", "opencode_service_version": None,
+            "opencode_herdr_plugin": "missing"})
+        self.assertNotIn("opencode", self.output())
+        self.assertEqual(sorted(os.listdir(self.folder.name)), ["bin"])
+
+    def test_the_version_comes_from_the_cli_alone(self):
+        self.install_cli()
+        for printed, expected in [("opencode v2.6.7", "2.6.7"), ("1.19.6", "1.19.6"), ("v2.7.0-beta.1", "2.7.0-beta.1"),
+                                  ("error: no such flag", None), ("", None)]:
+            with self.subTest(printed=printed), mock.patch.dict(os.environ, {"OPENCODE_TEST_VERSION": printed}):
+                self.assertEqual(doctor.opencode_version(), expected)
+        with open(self.log) as calls:
+            self.assertEqual(set(calls.read().splitlines()), {"--version"})
+        with mock.patch.object(doctor.subprocess, "run", side_effect=subprocess.TimeoutExpired("opencode", 5)):
+            self.assertIsNone(doctor.opencode_version())
+
+    def test_service_states(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        self.assertEqual(doctor.opencode_service(), ("none", None))
+        for fields, expected in [({"version": "2.6.7", "pid": os.getpid()}, ("running", "2.6.7")),
+                                 ({"version": "2.6.7", "pid": gone.pid}, ("stale", "2.6.7")),
+                                 ({"version": "1.19.6", "pid": os.getpid()}, ("unsupported", "1.19.6")),
+                                 ({"version": "3.0.0", "pid": os.getpid()}, ("unsupported", "3.0.0")),
+                                 ({"version": "2.6.7"}, ("unsupported", "2.6.7")),
+                                 ({"version": "2.6.7", "pid": True}, ("unsupported", "2.6.7")),
+                                 ({"version": "2.6.7", "pid": 2 ** 63}, ("unsupported", "2.6.7")),
+                                 ({"version": "9" * 5000 + ".0", "pid": os.getpid()}, ("unsupported", None)),
+                                 ({"pid": os.getpid()}, ("unsupported", None))]:
+            with self.subTest(fields=fields):
+                self.service(**fields)
+                self.assertEqual(doctor.opencode_service(), expected)
+        with open(os.path.join(self.state, "service.json"), "w") as out:
+            out.write("not json " + self.PASSWORD)
+        self.assertEqual(doctor.opencode_service(), ("unsupported", None))
+        for raw in (b"\xff\xfe", b"[" * 10000 + b"0" + b"]" * 10000):
+            with open(os.path.join(self.state, "service.json"), "wb") as out:
+                out.write(raw)
+            self.assertEqual(doctor.opencode_service(), ("unsupported", None))
+            os.makedirs(self.config, exist_ok=True)
+            with open(os.path.join(self.config, "cli.json"), "wb") as out:
+                out.write(raw)
+            doctor.opencode_herdr_plugin()
+        self.install_cli()
+        with open(self.binary, "wb") as out:
+            out.write(b"#!/bin/sh\nprintf '\\377\\376'\nprintf '\\377\\376' >&2\n")
+        self.assertIsNone(doctor.opencode_version())
+        with mock.patch.object(doctor.os, "kill", side_effect=PermissionError):
+            self.service(version="2.6.7", pid=4242)
+            self.assertEqual(doctor.opencode_service(), ("running", "2.6.7"))
+
+    def test_doctor_names_everything_and_never_the_password(self):
+        self.install_cli()
+        self.service(version="2.6.7\n" + self.PASSWORD, pid=os.getpid())
+        self.assertNotIn(self.PASSWORD, self.output() + self.output(["--json"]))
+        self.service(version="2.6.7", pid=os.getpid())
+        with mock.patch.object(doctor.subprocess, "run", wraps=doctor.subprocess.run) as run, \
+                mock.patch.object(doctor, "tmux_status", return_value={}), \
+                mock.patch.object(doctor, "checks", return_value=[]):
+            text, data = self.output(), json.loads(self.output(["--json"]))
+            self.assertEqual([call.args[0] for call in run.call_args_list], [[self.binary, "--version"]] * 2)
+        self.assertIn("opencode 2.6.7\n  opencode service: running (2.6.7)\n"
+                      "  herdr plugin for opencode: not installed (no herdr here)\n", text)
+        self.assertNotIn(self.PASSWORD, text + json.dumps(data))
+        self.assertEqual({key: value for key, value in data.items() if key.startswith("opencode")}, {
+            "opencode_version": "2.6.7", "opencode_service": "running", "opencode_service_version": "2.6.7",
+            "opencode_herdr_plugin": "missing"})
+        with mock.patch.dict(os.environ, {"OPENCODE_TEST_VERSION": "1.19.6"}):
+            os.remove(os.path.join(self.state, "service.json"))
+            text = self.output()
+        self.assertIn("opencode 1.19.6\n  warning: opencode 2.x is required for the Baran chat\n"
+                      "  opencode service: no service file; opencode 2.x starts it when it runs\n", text)
+
+    def test_herdr_plugin_for_2_x_is_told_from_the_1_x_one(self):
+        self.assertEqual(doctor.opencode_herdr_plugin(), "missing")
+        self.write("plugins/herdr-agent-state.js")
+        self.write("herdr-tui-session.js")
+        self.assertEqual(doctor.opencode_herdr_plugin(), "outdated")
+        self.write("herdr-opencode/tui.js")
+        self.assertEqual(doctor.opencode_herdr_plugin(), "outdated")
+        self.write("cli.json", '{\n  "plugins": ["./herdr-opencode"]\n}\n')
+        self.assertEqual(doctor.opencode_herdr_plugin(), "installed")
+        lines = doctor.opencode_lines({**doctor.opencode_status(), "opencode_herdr_plugin": "outdated"})
+        self.assertIn("  herdr plugin for opencode: set up for opencode 1.x only; "
+                      "run `herdr integration install opencode` again", lines)
+
+    def test_config_folder_follows_opencodes_own_rules(self):
+        self.assertEqual(doctor.opencode_config(), self.config)
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "/x/config"}):
+            self.assertEqual(doctor.opencode_config(), "/x/config/opencode")
+            with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": "/y/oc"}):
+                self.assertEqual(doctor.opencode_config(), "/y/oc")
+
+
 if __name__ == "__main__":
     unittest.main()
