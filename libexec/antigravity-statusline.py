@@ -14,9 +14,11 @@ Set up by `baran integrate antigravity`, or by hand in
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -26,6 +28,17 @@ REFRESH_EVERY = 600
 LIMITS = os.path.expanduser("~/.gemini/antigravity-cli/usage-limits.json")
 # The windows of the Gemini models and of the others the plan carries.
 WINDOWS = (("gemini-5h", "5h"), ("gemini-weekly", "7d"))
+# How full each conversation is, for the phone app: one small file a
+# conversation, <id>.json, with the two numbers and when they were seen.
+CONTEXT = os.path.expanduser("~/.config/baran/agy-context")
+CONTEXT_KEPT = 200
+CONTEXT_DAYS = 30
+UUID = r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+CONVERSATION = re.compile(UUID + r"\Z")
+# The only names ever removed from the folder: a record, and this writer's
+# own temporary file.
+RECORD = re.compile(UUID + r"\.json\Z")
+TEMPORARY = re.compile(r"\." + UUID + r"\.[0-9a-f]{16}\.tmp\Z")
 
 
 def buckets(data):
@@ -57,6 +70,81 @@ def context(data):
     return f"ctx {round(used)}%"
 
 
+def context_record(data, now):
+    """What is kept of one redraw, or None when it names no conversation or
+    its numbers are not ones to trust."""
+    window = data.get("context_window")
+    name = data.get("session_id")
+    if not isinstance(window, dict) or not isinstance(name, str) or not CONVERSATION.match(name):
+        return None
+    used, size = window.get("used_percentage"), window.get("context_window_size")
+    if type(used) not in (int, float) or not 0 <= used <= 100:    # no NaN passes this
+        return None
+    if type(size) is float and size.is_integer():
+        size = int(size)
+    if type(size) is not int or not 0 < size <= 10 ** 9:
+        return None
+    return {"v": 1, "id": name, "used_percentage": used, "context_window_size": size, "ts": round(now, 3)}
+
+
+def temporary_name(name):
+    return f".{name}.{os.urandom(8).hex()}.tmp"
+
+
+def keep_context(data, folder=None, now=None):
+    """Stores the conversation's share of its window and drops the records
+    past their age or number. The status line never fails or speaks over it."""
+    handle = temporary = None
+    try:
+        folder = folder or CONTEXT
+        now = time.time() if now is None else now
+        record = context_record(data, now)
+        if record is None:
+            return
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        # Everything below goes through this one descriptor, so the folder
+        # that was checked is the folder that is written.
+        handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if os.fstat(handle).st_mode & 0o077:
+            os.fchmod(handle, 0o700)
+        state = os.fstat(handle)
+        if not stat.S_ISDIR(state.st_mode) or state.st_uid != os.geteuid() or state.st_mode & 0o077:
+            return
+        name = temporary_name(record["id"])
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=handle)
+        temporary = name
+        with open(out, "w") as stream:
+            os.fchmod(out, 0o600)
+            json.dump(record, stream)
+        os.replace(temporary, record["id"] + ".json", src_dir_fd=handle, dst_dir_fd=handle)
+        temporary = None
+        kept = []
+        for name in os.listdir(handle):
+            ours = RECORD.match(name)
+            # A temporary file left by a redraw that was killed half way.
+            if not ours and not TEMPORARY.match(name):
+                continue
+            found = os.stat(name, dir_fd=handle, follow_symlinks=False)
+            if not stat.S_ISREG(found.st_mode):
+                continue
+            if now - found.st_mtime > (CONTEXT_DAYS * 86400 if ours else 60):
+                os.unlink(name, dir_fd=handle)
+            elif ours:
+                kept.append((found.st_mtime, name))
+        for _, name in sorted(kept)[:-CONTEXT_KEPT]:
+            os.unlink(name, dir_fd=handle)
+    except Exception:
+        pass
+    finally:
+        try:
+            if temporary:
+                os.unlink(temporary, dir_fd=handle)
+        except OSError:
+            pass
+        if handle is not None:
+            os.close(handle)
+
+
 def line(data, quota):
     parts = [(data.get("model") or {}).get("display_name") or "", context(data)]
     for name, label in WINDOWS:
@@ -81,6 +169,7 @@ def main(wrapped=None):
             os.replace(LIMITS + ".tmp", LIMITS)
         except OSError:
             pass
+    keep_context(data)
     if wrapped:
         # The user's own status line: it gets what Antigravity sent and
         # its output is the line.
