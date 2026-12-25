@@ -3,6 +3,11 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.31
+
+- The Antigravity (`agy`) status line keeps each conversation's context share for the Baran app, so an `agy` chat can show the exact percentage instead of tokens: only the share, the window size and the time are kept, in `~/.config/baran/agy-context/`, readable by you alone, at most 200 conversations and 30 days
+- `baran doctor` names opencode on a host that has it: its version, its service and herdr's plugin for it
+
 ## 0.3.30
 
 - The Antigravity (`agy`) status line shows how full the conversation is, as `agy` counts it: `Gemini Neon (High) · ctx 15% · 5h 3% · 7d 1%`. the share is `agy`'s own, which it counts against 512k tokens rather than the 1M window it names
