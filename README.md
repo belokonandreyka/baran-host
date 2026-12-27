@@ -178,6 +178,81 @@ Hermes sessions and the gateway to load it.
 
 Copy `extensions/baran-push.ts` to `~/.pi/agent/extensions/`.
 
+### opencode
+
+`baran integrate opencode` puts the `baran-push` plugin into
+`~/.config/opencode/plugins/baran-push/` (`$OPENCODE_CONFIG_DIR` or
+`$XDG_CONFIG_HOME/opencode` when set). opencode 2.x loads every folder there
+as a terminal plugin by its `tui.js`, in running terminals too, so no config
+file of yours is touched; `--remove` deletes that folder and nothing else.
+opencode 1.x is not supported. opencode is not in the list of integrations
+that the app reads, so the app draws no Install button for it and
+`baran doctor` does not show the plugin's state; only
+`baran integrate opencode` prints it.
+
+The plugin runs in the opencode terminal, not in the background service, so
+it knows the herdr pane it is in. It pushes four events: a question form
+(`form.created`), a permission request (`permission.asked`), the opening of
+the reply when a turn finishes (`session.execution.succeeded`), and a turn
+that stops with an error (`session.execution.failed`: `Stopped: ...`, once,
+and no "finished" push for that turn). An interruption is not told. The
+service tells every terminal about every session. A push names the pane of
+the terminal that sends it, so a terminal pushes only for the sessions that
+were on its screen; a session that no terminal has shown (one made through
+the API alone) sends nothing. A subagent (a session with a `parentID`) sends
+no "finished" and no "stopped" push, and neither does a parent's turn that
+only waits for a running subagent. A subagent's question or permission
+request does go out, from its parent's terminal, whose screen shows it too.
+A turn's error message is sent as one line of at most 120 characters with
+your home folder written as `~`; a message that contains something that
+looks like a credential (24 or more letters, digits or `_-+/=` in a row,
+which includes a long path, or `sk-`, `ghp_`, `Bearer `, `-----BEGIN`) is
+sent as `Stopped with an error.` instead. `opencode run` and `opencode mini`
+load no terminal plugins and send nothing.
+
+A phone shows one notification per pane, and every push replaces it. The
+plugin remembers only that one: the last question or permission request it
+sent, or the session whose "finished" or "stopped" push was last. It takes
+the push off the phones (`baran push clear`) when that one is over: the
+question is answered or cancelled, or the turn of the session that asked
+ends, fails or is interrupted (a permission request of an interrupted turn
+gets no answer event), or the session is deleted; for a "finished" push,
+when its session goes on, is interrupted or is deleted. While the last push
+is a question that is still open, no "finished" or "stopped" push is sent:
+it would take the question's place on the phone. It is not sent later either. Within
+one terminal at most one `baran push` runs, and at most one clear and one
+send wait for it, the clear first; a newer send takes the place of the send
+that waits and a newer clear the place of both. Nothing you would see is
+lost by that: a phone shows only the newest notification of a pane.
+A `baran push` that hangs holds back only the calls behind it, never the
+terminal. The plugin remembers at most 200 sessions and forgets a session
+when it is deleted.
+
+Known limits:
+
+- If two questions are open in one terminal and the newer one is answered
+  first, the phone shows nothing while the older one still waits; opening
+  the app shows the pane's state. The same happens when the newer question's
+  push could not be sent.
+
+- Two terminals on one session give two notifications: every terminal that
+  has shown the session sends its own.
+- Outside herdr, terminals with the same title (`opencode · folder`) share
+  one notification on the phone and one "waiting" note on the host: the
+  newest push replaces the other terminal's, and an answer in one terminal
+  takes off a question that is still open in the other. In herdr every pane
+  has its own.
+- A notification is not cleared if the terminal that sent it was closed, or
+  the plugin was reloaded, before the answer.
+- A send that failed is not retried; the next event is sent as usual.
+
+The events are those of the terminal plugin API at opencode's tag
+[v2.6.7](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/plugin/src/tui/context.ts)
+(`data.listen`), the same ones its own
+[notification plugin](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/tui/src/feature-plugins/system/notifications.ts)
+uses; folders under `plugins/` are found by
+[discovery.ts](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/tui/src/plugin/discovery.ts).
+
 ## Host status
 
 `baran doctor` lists what works on this host (APNs key, registered phone, push
@@ -208,7 +283,7 @@ version or an unreadable file), `opencode_service_version` (string or null)
 and `opencode_herdr_plugin` (`installed`, `outdated`: set up for opencode 1.x
 only, or `missing`).
 
-`baran integrate claude|codex|hermes|pi` sets the hooks up and `--remove` takes them out;
+`baran integrate claude|codex|hermes|pi|antigravity|opencode` sets the hooks up and `--remove` takes them out;
 `~/.claude/settings.json` is backed up to `settings.json.bak-baran` first, and
 another Claude Code status line is left alone. The app runs both over SSH (long-press a
 connection → Host status).

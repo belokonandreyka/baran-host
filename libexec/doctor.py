@@ -1,9 +1,13 @@
 """What works on this host for the Baran app, and the hooks it can set up.
 
   baran doctor [--json]              checks, versions and integrations
-  baran integrate claude|codex|hermes|pi|antigravity           install or update one integration
-  baran integrate claude|codex|hermes|pi|antigravity --remove  take it out again
+  baran integrate claude|codex|hermes|pi|antigravity|opencode           install or update one integration
+  baran integrate claude|codex|hermes|pi|antigravity|opencode --remove  take it out again
   baran fix herdr                                  install herdr with its own installer
+
+opencode is not in the list of integrations that the app reads, so the app
+draws no Install button for it and `baran doctor` does not show the plugin's
+state; only `baran integrate opencode` prints it.
 
 The app runs these over SSH; --json is what it reads.
 """
@@ -40,6 +44,7 @@ BUNDLED_PI = os.path.join(ROOT, "extensions", "baran-push.ts")
 BUNDLED_HERMES = os.path.join(ROOT, "extensions", "hermes", "baran-push")
 HERMES_HOME = os.path.expanduser("~/.hermes")
 HERMES_PLUGIN = os.path.join(HERMES_HOME, "plugins", "baran-push")
+BUNDLED_OPENCODE = os.path.join(ROOT, "extensions", "opencode", "baran-push")
 LATEST = "https://baran.party/latest"
 HC_RECOMMENDED = "0.1.23"
 
@@ -461,6 +466,57 @@ def opencode_status():
             "opencode_service_version": version, "opencode_herdr_plugin": opencode_herdr_plugin()}
 
 
+def opencode_plugin():
+    # opencode 2.x loads every folder under plugins/ by its tui.js; no config file names it.
+    return os.path.join(opencode_config(), "plugins", "baran-push")
+
+
+def opencode_files():
+    """The plugin as it should be on this host, with the baran path filled in."""
+    files = {}
+    for name in sorted(os.listdir(BUNDLED_OPENCODE)):
+        if name.endswith(".js"):
+            with open(os.path.join(BUNDLED_OPENCODE, name), encoding="utf-8") as source:
+                files[name] = source.read().replace(
+                    "@BARAN@", command_path().replace("\\", "\\\\").replace('"', '\\"'))
+    return files
+
+
+def opencode_present():
+    return bool(opencode_cli()) or os.path.isdir(opencode_config())
+
+
+def opencode_state():
+    """Not among the report's integrations: the app offers no button for it,
+    the pushes are set up by `baran integrate opencode` alone."""
+    target = opencode_plugin()
+    if not os.path.isdir(target):
+        state = "missing"
+    else:
+        def same(name, text):
+            try:
+                with open(os.path.join(target, name), encoding="utf-8") as installed:
+                    return installed.read() == text
+            except (OSError, ValueError):
+                return False
+        state = "installed" if all(same(name, text) for name, text in opencode_files().items()) else "outdated"
+    return {"id": "opencode", "name": "opencode", "present": opencode_present(), "state": state}
+
+
+def integrate_opencode(remove):
+    target = opencode_plugin()
+    if remove:
+        shutil.rmtree(target, ignore_errors=True)
+        return
+    if not opencode_present():
+        sys.exit("opencode is not installed on this host")
+    version = opencode_version()
+    if version and not version.startswith("2."):
+        sys.exit(f"opencode {version} is installed; the pushes need opencode 2.x")
+    for name, text in opencode_files().items():
+        atomic_write(os.path.join(target, name), text)
+
+
 def pi_state():
     present = bool(shutil.which("pi")) or os.path.isdir(os.path.expanduser("~/.pi"))
     target = os.path.join(PI_EXTENSIONS, "baran-push.ts")
@@ -780,9 +836,10 @@ def integrate(arguments):
     names = [a for a in arguments if not a.startswith("-")]
     actions = {"claude": (integrate_claude, claude_state), "codex": (integrate_codex, codex_state),
                "hermes": (integrate_hermes, hermes_state), "pi": (integrate_pi, pi_state),
-               "antigravity": (integrate_antigravity, antigravity_state)}
+               "antigravity": (integrate_antigravity, antigravity_state),
+               "opencode": (integrate_opencode, opencode_state)}
     if len(names) != 1 or names[0] not in actions:
-        print("usage: baran integrate claude|codex|hermes|pi|antigravity [--remove]", file=sys.stderr)
+        print("usage: baran integrate claude|codex|hermes|pi|antigravity|opencode [--remove]", file=sys.stderr)
         return 2
     change, state = actions[names[0]]
     change("--remove" in arguments)

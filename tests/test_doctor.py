@@ -448,6 +448,7 @@ class OpencodeTest(unittest.TestCase):
                                                    "OPENCODE_TEST_VERSION": "opencode v2.6.7"}, clear=True),
                       mock.patch.object(doctor, "tool", side_effect=lambda name:
                                         self.binary if name == "opencode" and os.path.exists(self.binary) else None),
+                      mock.patch.object(doctor, "command_path", return_value="/bin/baran"),
                       mock.patch.object(doctor, "latest", return_value=None)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -470,6 +471,14 @@ class OpencodeTest(unittest.TestCase):
             out.write(text)
         return path
 
+    def tree(self):
+        found = {}
+        for folder, _, names in os.walk(self.config):
+            for name in names:
+                with open(os.path.join(folder, name)) as source:
+                    found[os.path.relpath(os.path.join(folder, name), self.config)] = source.read()
+        return found
+
     def output(self, arguments=()):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -481,6 +490,11 @@ class OpencodeTest(unittest.TestCase):
             "opencode_version": None, "opencode_service": "none", "opencode_service_version": None,
             "opencode_herdr_plugin": "missing"})
         self.assertNotIn("opencode", self.output())
+        self.assertEqual(doctor.opencode_state(), {"id": "opencode", "name": "opencode", "present": False,
+                                                   "state": "missing"})
+        with self.assertRaises(SystemExit):
+            doctor.integrate_opencode(False)
+        doctor.integrate_opencode(True)
         self.assertEqual(sorted(os.listdir(self.folder.name)), ["bin"])
 
     def test_the_version_comes_from_the_cli_alone(self):
@@ -570,6 +584,50 @@ class OpencodeTest(unittest.TestCase):
             self.assertEqual(doctor.opencode_config(), "/x/config/opencode")
             with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": "/y/oc"}):
                 self.assertEqual(doctor.opencode_config(), "/y/oc")
+                self.assertEqual(doctor.opencode_plugin(), "/y/oc/plugins/baran-push")
+
+    def test_install_update_and_remove_touch_only_our_plugin_folder(self):
+        self.install_cli()
+        self.write("opencode.json", '{"model": "x/y"}\n')
+        self.write("cli.json", '{"plugins": ["./herdr-opencode"]}\n')
+        self.write("plugins/mine/tui.js", "export default {}\n")
+        before = self.tree()
+        doctor.integrate_opencode(False)
+        installed = self.tree()
+        self.assertEqual(doctor.opencode_state()["state"], "installed")
+        self.assertEqual(set(installed) - set(before), {os.path.join("plugins", "baran-push", "tui.js")})
+        self.assertEqual({name: installed[name] for name in before}, before)
+        self.assertIn('const BARAN = "/bin/baran";', installed[os.path.join("plugins", "baran-push", "tui.js")])
+        doctor.integrate_opencode(False)
+        self.assertEqual(self.tree(), installed)
+        # Another baran path (brew after the script install) or an older file: outdated until set up again.
+        with mock.patch.object(doctor, "command_path", return_value="/opt/homebrew/bin/baran"):
+            self.assertEqual(doctor.opencode_state()["state"], "outdated")
+        self.write("plugins/baran-push/tui.js", "old plugin")
+        self.assertEqual(doctor.opencode_state()["state"], "outdated")
+        doctor.integrate_opencode(False)
+        self.assertEqual(self.tree(), installed)
+        doctor.integrate_opencode(True)
+        doctor.integrate_opencode(True)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(doctor.opencode_state()["state"], "missing")
+
+    def test_the_command_sets_it_up_and_the_app_gets_no_button(self):
+        self.install_cli()
+        for arguments, state in (["opencode"], "installed"), (["opencode"], "installed"), (["opencode", "--remove"], "missing"):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(doctor.integrate(arguments), 0)
+            self.assertEqual(output.getvalue(), f"opencode: {state}\n")
+        doctor.integrate_opencode(False)
+        # The app draws an Install or Update button for every entry of `integrations`.
+        self.assertNotIn("opencode", [item["id"] for item in json.loads(self.output(["--json"]))["integrations"]])
+
+    def test_opencode_1_x_is_not_set_up(self):
+        self.install_cli()
+        with mock.patch.dict(os.environ, {"OPENCODE_TEST_VERSION": "1.19.6"}), self.assertRaises(SystemExit):
+            doctor.integrate_opencode(False)
+        self.assertFalse(os.path.exists(self.config))
 
 
 if __name__ == "__main__":

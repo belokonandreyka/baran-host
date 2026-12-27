@@ -2,7 +2,12 @@
 import io
 import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -373,6 +378,593 @@ class HermesClearTest(unittest.TestCase):
                 p._outgoing.join()
         self.assertEqual(calls, [([p.BARAN, "push", "send", "Hermes · x", "Question"], "w1:p1"),
                                  ([p.BARAN, "push", "clear", "Hermes · x"], "w1:p1")])
+
+
+# Feeds the opencode plugin the events of opencode 2.x's terminal plugin API
+# (`data.listen`) and a stand-in for the terminal's own data. Every `baran`
+# the plugin starts must be detached and unref'd, and only one may run at a
+# time; the driver waits for them to end after each event (`settle`), or only
+# at the very end, or not at all (`abandon`: a sender that hangs).
+OPENCODE_DRIVER = """
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const spec = JSON.parse(process.argv[2]);
+const live = new Set();
+let attached = 0;
+let together = 0;
+const spawn = childProcess.spawn;
+childProcess.spawn = (command, args, options) => {
+  if (live.size) together++;
+  const child = spawn(command, args, options);
+  if (!options?.detached) attached++;
+  attached++;
+  child.unref = () => { attached--; };
+  const over = new Promise((resolve) => { child.on("exit", resolve); child.on("error", resolve); });
+  live.add(over);
+  over.then(() => live.delete(over));
+  return child;
+};
+syncBuiltinESMExports();
+const plugin = (await import("./tui.mjs")).default;
+const settled = async () => {
+  do {
+    await Promise.all([...live]);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  } while (live.size);
+};
+let handler;
+const below = (id) => Object.keys(spec.sessions).filter((key) => {
+  for (let at = key; at; at = spec.sessions[at]?.parentID) if (at === id) return true;
+  return false;
+});
+plugin.setup({
+  location: { directory: spec.directory },
+  ui: { router: { current: () => spec.route } },
+  data: {
+    listen: (listener) => { handler = listener; return () => {}; },
+    session: {
+      get: (id) => spec.sessions[id],
+      family: below,
+      status: (id) => (spec.running.includes(id) ? "running" : "idle"),
+      message: { list: (id) => spec.messages[id] ?? [] },
+    },
+  },
+});
+for (const event of spec.events) {
+  if (event.route) spec.route = event.route;
+  else if (event.running) spec.running = event.running;
+  else if (!event.settle) handler({ details: event });
+  if (spec.settle || event.settle) await settled();
+}
+if (spec.abandon) {
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  if (attached || together) process.exit(3);
+  process.exit(0);
+}
+await settled();
+if (attached) throw new Error("a baran call was not detached and unref'd");
+if (together) throw new Error("a baran call was started while another one ran");
+"""
+
+# Stands in for `baran` with the real `baran push` behind it, up to the relay:
+# what would reach a phone is logged with the pane it came from.
+OPENCODE_HOST = """#!/usr/bin/env python3
+import os, sys
+sys.path.insert(0, os.environ["LIBEXEC"])
+import push
+pane = os.environ["HERDR_PANE_ID"]
+def log(*words):
+    with open(os.environ["CALLS"], "a") as out:
+        out.write("|".join(words) + "\\n")
+push.BASE = os.environ["BASE"]
+push.quiet = lambda kind: False
+push.at_the_mac = lambda: False
+push.send_relayed = lambda device, title, body, kind=None: (log("sent", pane, body), (True, False))[1]
+push.clear_relayed = lambda device, title: log("cleared", pane)
+kind, rest = push.split_kind(sys.argv[3:])
+if sys.argv[2] == "clear":
+    push.clear(sys.argv[3])
+else:
+    getattr(push, sys.argv[2])(*rest, kind=kind)
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "the opencode plugin is JavaScript: needs node")
+class OpencodePluginTest(unittest.TestCase):
+    ROOT, KID, OTHER = "ses_root", "ses_kid", "ses_other"
+    # Stands in for `baran`: logs the call; one with SLOW in it takes a while
+    # and logs its end, one with FAIL in it exits with an error, one with HANG
+    # in it logs its pid and stays.
+    BARAN = ("#!/bin/sh\nIFS='|'\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\n"
+             "case \"$*\" in\n*SLOW*) sleep 1; echo over >> \"$CALLS\";;\n*FAIL*) exit 7;;\n"
+             "*HANG*) echo \"pid $$\" >> \"$CALLS\"; exec sleep 60;;\nesac\n")
+    # Stands in for a phone: a push is on its screen ($CALLS.shown) until a
+    # clear takes it off, and a clear takes 300 ms to get there. A call is
+    # logged when it has reached the phone.
+    PHONE = ("#!/bin/sh\nIFS='|'\ncase \"$2\" in\nclear) sleep 0.3; : > \"$CALLS.shown\";;\n"
+             "*) printf '%s\\n' \"$*\" > \"$CALLS.shown\";;\nesac\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\n")
+    # The same with the Mac in use: `baran push notify` sends nothing.
+    PHONE_AT_THE_MAC = PHONE.replace("*) printf", "notify) ;;\n*) printf")
+
+    def run_plugin(self, events, route=None, messages=None, running=(), settle=True, baran=BARAN, panes=("w1:p1",),
+                   abandon=False):
+        """The `baran push` calls the plugin makes, in order. `panes`: one
+        terminal for each, all at once, each fed the same events."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.log, path = os.path.join(folder.name, "calls"), os.path.join(folder.name, "baran")
+        if baran:
+            with open(path, "w") as out:
+                out.write(baran)
+            os.chmod(path, 0o755)
+        with open(os.path.join(folder.name, "devices.json"), "w") as out:
+            json.dump([{"relay": "https://r", "id": "a", "secret": "s", "key": "AA=="}], out)
+        here = os.path.dirname(os.path.abspath(__file__))
+        source = os.path.join(here, "..", "extensions", "opencode", "baran-push", "tui.js")
+        with open(source, encoding="utf-8") as bundled, open(os.path.join(folder.name, "tui.mjs"), "w") as out:
+            out.write(bundled.read().replace("@BARAN@", path))
+        with open(os.path.join(folder.name, "driver.mjs"), "w") as out:
+            out.write(OPENCODE_DRIVER)
+        spec = {"directory": "/work/weather", "events": events, "running": list(running), "messages": messages or {},
+                "route": route or {"type": "session", "sessionID": self.ROOT}, "settle": settle, "abandon": abandon,
+                "sessions": {self.ROOT: {"id": self.ROOT}, self.KID: {"id": self.KID, "parentID": self.ROOT},
+                             self.OTHER: {"id": self.OTHER}}}
+        env = {**os.environ, "CALLS": self.log, "BASE": folder.name, "LIBEXEC": os.path.join(here, "..", "libexec")}
+        terminals = [subprocess.Popen([shutil.which("node"), os.path.join(folder.name, "driver.mjs"), json.dumps(spec)],
+                                      env={**env, "HERDR_PANE_ID": pane}, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for pane in panes]
+        for terminal in terminals:
+            errors = terminal.communicate(timeout=60)[1]
+            self.assertEqual(terminal.returncode, 0, errors)
+        try:
+            with open(self.log) as calls:
+                return calls.read().splitlines()
+        except OSError:
+            return []
+
+    def event(self, kind, session=None, **data):
+        """Every opencode event has its own id, the same in every terminal."""
+        self.events = getattr(self, "events", 0) + 1
+        return {"id": f"evt_{self.events}", "type": kind,
+                "data": {**({"sessionID": session} if session else {}), **data}}
+
+    def asked(self, name, action="shell", session=None):
+        return self.event("permission.asked", session or self.ROOT, id=name, action=action)
+
+    def replied(self, name, session=None):
+        return self.event("permission.replied", session or self.ROOT, requestID=name)
+
+    def test_a_finished_session_sends_the_reply_and_the_next_prompt_clears(self):
+        reply = {"type": "assistant", "content": [{"type": "tool"}, {"type": "text", "text": "All  done.\nSee x."}]}
+        calls = self.run_plugin([self.event("session.execution.succeeded", self.ROOT),
+                                 self.event("session.execution.started", self.ROOT)],
+                                messages={self.ROOT: [{"type": "user", "text": "go"}, reply, {"type": "idle"}]})
+        self.assertEqual(calls, ["push|notify|opencode · weather|All done. See x.",
+                                 "push|clear|opencode · weather"])
+        self.assertEqual(self.run_plugin([self.event("session.execution.succeeded", self.ROOT)]),
+                         ["push|notify|opencode · weather|Finished and is waiting for you."])
+
+    def test_a_subagent_finishing_sends_nothing(self):
+        created = self.event("session.created", self.KID, parentID=self.ROOT)
+        self.assertEqual(self.run_plugin([created, self.event("session.execution.started", self.KID),
+                                          self.event("session.execution.succeeded", self.KID),
+                                          self.event("session.execution.failed", self.KID, error={"message": "x"})]), [])
+        # The parent's turn that only waits for its subagent is not the end either.
+        self.assertEqual(self.run_plugin([self.event("session.execution.succeeded", self.ROOT)], running=[self.KID]), [])
+
+    def test_a_subagents_question_and_permission_go_out(self):
+        form = {"id": "frm_1", "sessionID": self.KID, "title": "Questions",
+                "fields": [{"key": "q0", "title": "Colour", "description": "Which colour?"}]}
+        created = self.event("form.created", form=form)
+        asked = self.event("permission.asked", self.KID, id="per_1", action="shell", resources=["rm -r build", "ls"])
+        calls = self.run_plugin([created, created, asked, self.event("form.replied", self.KID, id="frm_1"),
+                                 self.replied("per_1", self.KID)])
+        # The push comes off when the question it shows, the newest, is answered.
+        ask = "push|send|--kind|ask|opencode · weather|Asks: Which colour?"
+        self.assertEqual(calls, [ask, ask,
+                                 "push|send|--kind|ask|opencode · weather|Needs permission: shell rm -r build; ls",
+                                 "push|clear|opencode · weather"])
+
+    def test_sessions_of_other_terminals_are_left_to_them(self):
+        events = [self.event("session.execution.succeeded", self.OTHER), self.asked("per_2", session=self.OTHER)]
+        self.assertEqual(self.run_plugin(events), [])
+        self.assertEqual(self.run_plugin(events, route={"type": "home"}), [])
+        # Nor their answers: this terminal sent nothing it could take off.
+        self.assertEqual(self.run_plugin(events + [self.replied("per_2", self.OTHER),
+                                                   self.event("session.execution.started", self.OTHER)]), [])
+        # A session that was on this screen stays this terminal's after a look at another one.
+        moved = [self.event("session.status", self.ROOT), {"route": {"type": "session", "sessionID": self.OTHER}},
+                 self.event("session.execution.succeeded", self.ROOT)]
+        self.assertEqual(self.run_plugin(moved), ["push|notify|opencode · weather|Finished and is waiting for you."])
+
+    def test_two_terminals_on_one_session_each_push_and_each_clears_its_own(self):
+        events = [self.asked("per_1"), self.replied("per_1"), self.event("session.execution.succeeded", self.ROOT),
+                  self.event("session.execution.started", self.ROOT),
+                  self.event("session.execution.succeeded", self.KID)]
+        calls = self.run_plugin(events, baran=OPENCODE_HOST, panes=("w1:p1", "w1:p2"))
+        # Every terminal that shows the session tells of it (twice on the
+        # phone), in the order of the events, and takes off what it sent.
+        for pane in ("w1:p1", "w1:p2"):
+            self.assertEqual([call.replace(f"|{pane}", "") for call in calls if pane in call],
+                             ["sent|Needs permission: shell", "cleared", "sent|Finished and is waiting for you.", "cleared"])
+        self.assertEqual(len(calls), 8)
+
+    def on_the_phone(self):
+        try:
+            with open(self.log + ".shown") as shown:
+                return shown.read().strip().split("|")[-1]
+        except OSError:
+            return ""
+
+    def test_one_call_runs_and_one_waits_and_the_newest_takes_its_place(self):
+        calls = self.run_plugin([self.asked("per_1", "SLOW"), self.asked("per_2", "two"), self.asked("per_3", "three")],
+                                settle=False)
+        self.assertEqual([call.split(" ")[-1] for call in calls], ["SLOW", "over", "three"])
+        # However many events come behind a slow sender, one send is all that waits.
+        many = [self.asked(f"per_{number}", f"n{number}") for number in range(300)]
+        calls = self.run_plugin([self.asked("per_s", "SLOW")] + many, settle=False)
+        self.assertEqual([call.split(" ")[-1] for call in calls], ["SLOW", "over", "n299"])
+        # With nothing in the way every call goes out, in the order of the events.
+        calls = self.run_plugin([self.asked("per_1", "one"), self.asked("per_2", "two"), self.replied("per_1"),
+                                 self.replied("per_2"), self.asked("per_3", "three")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "send", "clear", "send"])
+
+    def other_too(self):
+        """The steps that put a second session on this terminal's screen and go back."""
+        return [{"route": {"type": "session", "sessionID": self.OTHER}}, self.event("session.status", self.OTHER),
+                {"route": {"type": "session", "sessionID": self.ROOT}}]
+
+    def test_whatever_overtakes_what_the_phone_ends_up_right(self):
+        """The first call is still running when the other events come: all of
+        them meet in the one waiting place. A clear takes 300 ms."""
+        done, start = (self.event(f"session.execution.{kind}", self.ROOT) for kind in ("succeeded", "started"))
+        ask = {name: self.asked(f"per_{name}", name) for name in "ABC"}
+        got = {name: self.replied(f"per_{name}") for name in "ABC"}
+        finished, permission = "Finished and is waiting for you.", "Needs permission: "
+        # A second session that was on this terminal's screen, with its own question and end.
+        seen = self.other_too()
+        ask_other, got_other = self.asked("per_O", "O", self.OTHER), self.replied("per_O", self.OTHER)
+        done_other = self.event("session.execution.succeeded", self.OTHER)
+        cases = [
+            # A send that waits gives way to a newer send.
+            ("send, send, send", [ask["A"], ask["B"], ask["C"]], ["send", "send"], permission + "C"),
+            # Answered while its send still runs: the clear comes after it.
+            ("send, clear", [ask["A"], got["A"]], ["send", "clear"], ""),
+            # A send that waits gives way to the clear: it is never shown.
+            ("send, send, clear", [ask["A"], ask["B"], got["A"], got["B"]], ["send", "clear"], ""),
+            # A clear that waits stays in front of whatever is sent after it.
+            ("notify, clear, ask", [done, start, ask["A"]], ["notify", "clear", "send"], permission + "A"),
+            ("send, clear, ask", [ask["A"], got["A"], ask["B"]], ["send", "clear", "send"], permission + "B"),
+            ("send, clear, notify", [ask["A"], got["A"], done], ["send", "clear", "notify"], finished),
+            # ... the send behind it gives way to a newer send or to a newer clear.
+            ("send, clear, notify, clear", [ask["A"], got["A"], done, start], ["send", "clear"], ""),
+            ("send, clear, notify, ask", [ask["A"], got["A"], done, ask["B"]], ["send", "clear", "send"],
+             permission + "B"),
+            ("send, clear, notify, ask, clear", [ask["A"], got["A"], done, ask["B"], got["B"], start],
+             ["send", "clear"], ""),
+            # A clear in flight is over before the next question is sent.
+            ("notify; clear, ask", [done, {"settle": True}, start, ask["A"]], ["notify", "clear", "send"],
+             permission + "A"),
+            ("notify; clear, ask, ask, clear, ask", [done, {"settle": True}, start, ask["A"], ask["B"], got["A"],
+                                                     got["B"], ask["C"]], ["notify", "clear", "clear", "send"],
+             permission + "C"),
+            # Two sessions in this terminal: the end of one does not replace the other's open question,
+            ("send, other's notify", seen + [ask["A"], done_other], ["send"], permission + "A"),
+            ("send, other's notify, clear", seen + [ask["A"], done_other, got["A"]], ["send", "clear"], ""),
+            # ... and does not keep the other's answered question on the phone.
+            ("other's notify, send, clear", seen + [done_other, ask["A"], got["A"]], ["notify", "clear"], ""),
+            ("other's notify; send, clear", seen + [done_other, {"settle": True}, ask["A"], got["A"]],
+             ["notify", "send", "clear"], ""),
+            ("send, other's send, clear, clear", seen + [ask["A"], ask_other, got["A"], got_other],
+             ["send", "clear"], ""),
+        ]
+        for name, events, expected, left in cases:
+            with self.subTest(name):
+                calls = self.run_plugin(events, settle=False, baran=self.PHONE)
+                self.assertEqual([call.split("|")[1] for call in calls], expected)
+                self.assertEqual(self.on_the_phone(), left)
+        # Why the clear stays in front of "finished": with the Mac in use that
+        # push is not sent, and the answered question would stay on the phone.
+        calls = self.run_plugin([ask["A"], got["A"], done], settle=False, baran=self.PHONE_AT_THE_MAC)
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "notify"])
+        self.assertEqual(self.on_the_phone(), "")
+
+    def test_the_clear_waits_for_this_terminals_last_question(self):
+        calls = self.run_plugin([self.asked("per_1", "SLOW"), self.replied("per_1")], settle=False)
+        self.assertEqual([call.split("|")[:2][-1] for call in calls], ["send", "over", "clear"])
+        calls = self.run_plugin([self.asked("per_1"), self.asked("per_2"), self.replied("per_1"), self.replied("per_1"),
+                                 self.replied("per_2"), self.replied("per_2")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "send", "clear"])
+        # A turn cut short takes its question with it.
+        calls = self.run_plugin([self.asked("per_1", session=self.KID),
+                                 self.event("session.execution.interrupted", self.KID, reason="user")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear"])
+        # So does a turn that ends with its question open, before "finished" is told.
+        calls = self.run_plugin([self.asked("per_1"), self.event("session.execution.succeeded", self.ROOT)])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "notify"])
+
+    def test_a_clear_that_waits_is_not_given_up_for_the_next_question(self):
+        # Answered while its send still runs, then the next question's send fails:
+        # without the clear the answered question would stay on the phone.
+        calls = self.run_plugin([self.asked("per_1", "SLOW"), self.replied("per_1"), self.asked("per_2", "FAIL")],
+                                settle=False)
+        self.assertEqual([call.split("|")[:2][-1] for call in calls], ["send", "over", "clear", "send"])
+
+    def test_the_clear_is_the_terminals_whatever_another_session_left(self):
+        done = self.event("session.execution.succeeded", self.OTHER)
+        # The other session's "finished" was replaced on the phone by the question: it holds no clear back.
+        calls = self.run_plugin(self.other_too() + [done, self.asked("per_1"), self.replied("per_1")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["notify", "send", "clear"])
+        # Nor does the newest "finished" stay when its own session goes on.
+        calls = self.run_plugin(self.other_too() + [done, self.event("session.execution.succeeded", self.ROOT),
+                                                    self.event("session.execution.started", self.OTHER),
+                                                    self.event("session.execution.started", self.ROOT)])
+        self.assertEqual([call.split("|")[1] for call in calls], ["notify", "notify", "clear"])
+        # Questions of two sessions: the clear waits for the last of them.
+        calls = self.run_plugin(self.other_too() + [self.asked("per_1"), self.asked("per_2", session=self.OTHER),
+                                                    self.replied("per_1"), self.replied("per_2", self.OTHER)])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "send", "clear"])
+
+    def test_a_finished_session_does_not_replace_an_open_question_of_another(self):
+        done = self.event("session.execution.succeeded", self.OTHER)
+        failed = self.event("session.execution.failed", self.OTHER, error={"message": "No credit"})
+        for end in (done, failed):
+            calls = self.run_plugin(self.other_too() + [self.asked("per_1"), end], baran=self.PHONE)
+            self.assertEqual([call.split("|")[1] for call in calls], ["send"])
+            self.assertEqual(self.on_the_phone(), "Needs permission: shell")
+        # The "finished" held back is not sent once the question is answered: the phone is clear.
+        calls = self.run_plugin(self.other_too() + [self.asked("per_1"), done, self.replied("per_1")], baran=self.PHONE)
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear"])
+        self.assertEqual(self.on_the_phone(), "")
+        # It was still the end of that turn: a late error of it is not told either, the next turn is.
+        calls = self.run_plugin(self.other_too() + [self.asked("per_1"), done, self.replied("per_1"), failed,
+                                                    self.event("session.execution.started", self.OTHER), done])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "notify"])
+        # A deleted session, or one over the limit, leaves no question open for ever.
+        calls = self.run_plugin(self.other_too() + [self.asked("per_1", session=self.OTHER),
+                                                    self.event("session.deleted", self.OTHER),
+                                                    self.event("session.execution.succeeded", self.ROOT)])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "notify"])
+        looked = [step for number in range(200) for step in (
+            {"route": {"type": "session", "sessionID": f"ses_{number}"}}, self.event("session.status", f"ses_{number}"))]
+        calls = self.run_plugin([self.asked("per_1")] + looked + [self.event("session.execution.succeeded", self.ROOT),
+                                                                  self.event("session.execution.succeeded", "ses_199")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "notify"])
+
+    def test_a_sender_that_hangs_holds_back_its_own_calls_and_nothing_else(self):
+        events = [self.asked("per_1", "HANG"), self.asked("per_2"), self.replied("per_1"), self.replied("per_2"),
+                  self.event("session.execution.succeeded", self.ROOT)] + \
+                 [self.asked(f"per_n{number}") for number in range(300)]
+        began = time.monotonic()
+        calls = self.run_plugin(events, settle=False, abandon=True)
+        took = time.monotonic() - began
+        for call in calls:
+            if call.startswith("pid "):
+                os.kill(int(call.split()[1]), signal.SIGKILL)
+        self.assertEqual(calls[0], "push|send|--kind|ask|opencode · weather|Needs permission: HANG")
+        self.assertEqual(len(calls), 2, calls)
+        # Every event was taken and the terminal went on; the sender hangs for 60 s.
+        self.assertLess(took, 20)
+
+    def test_a_failed_turn_is_told_once_and_not_as_finished_too(self):
+        failed = self.event("session.execution.failed", self.ROOT, error={"type": "provider", "message": "No credit"})
+        done, start = (self.event(f"session.execution.{kind}", self.ROOT) for kind in ("succeeded", "started"))
+        calls = self.run_plugin([failed, failed, done, start, done, failed, start,
+                                 self.event("session.execution.failed", self.ROOT, error={})])
+        self.assertEqual(calls, ["push|notify|opencode · weather|Stopped: No credit",
+                                 "push|clear|opencode · weather",
+                                 "push|notify|opencode · weather|Finished and is waiting for you.",
+                                 "push|clear|opencode · weather",
+                                 "push|notify|opencode · weather|Stopped with an error."])
+        # An interruption is not told at all; it takes the push of the turn off.
+        calls = self.run_plugin([failed, self.event("session.execution.interrupted", self.ROOT, reason="user")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["notify", "clear"])
+
+    def test_a_deleted_session_is_forgotten(self):
+        gone = self.event("session.deleted", self.ROOT)
+        away = {"route": {"type": "home"}}
+        done = self.event("session.execution.succeeded", self.ROOT)
+        # Its open question comes off the phones, and it is no longer this terminal's.
+        calls = self.run_plugin([self.asked("per_1"), away, gone, done, self.asked("per_2")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear"])
+        # A deleted subagent takes its own question along, not its parent's.
+        calls = self.run_plugin([self.asked("per_1", session=self.KID), self.asked("per_2"),
+                                 self.event("session.deleted", self.KID), self.replied("per_2")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "send", "clear"])
+        # What is remembered of its turn goes too: the same session id on screen again starts afresh.
+        failed = self.event("session.execution.failed", self.ROOT, error={"message": "No credit"})
+        calls = self.run_plugin([failed, failed, gone, failed])
+        self.assertEqual([call.split("|")[1] for call in calls], ["notify", "clear", "notify"])
+        # The parent a `session.created` named is forgotten with the child.
+        born = self.event("session.created", "ses_new", parentID=self.ROOT)
+        calls = self.run_plugin([born, self.asked("per_1", session="ses_new"), self.replied("per_1"),
+                                 self.event("session.deleted", "ses_new"), self.asked("per_2", session="ses_new")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear"])
+
+    def test_what_a_terminal_remembers_has_a_limit(self):
+        cap, home = 200, {"route": {"type": "home"}}
+        done = self.event("session.execution.succeeded", self.ROOT)
+        # Sessions that were on screen: the one looked at longest ago goes first.
+        looked = [step for number in range(cap) for step in (
+            {"route": {"type": "session", "sessionID": f"ses_{number}"}}, self.event("session.status", f"ses_{number}"))]
+        calls = self.run_plugin(looked + [home, done, self.event("session.execution.succeeded", "ses_1")])
+        self.assertEqual(calls, ["push|notify|opencode · weather|Finished and is waiting for you."])
+        self.assertEqual(len(self.run_plugin(looked[:-2] + [home, done])), 1)
+        # Parents told by `session.created`, and turns whose end was told.
+        born = [self.event("session.created", f"ses_kid{number}", parentID=self.ROOT) for number in range(cap + 1)]
+        calls = self.run_plugin([born[0], self.asked("per_1", session="ses_kid0"), self.replied("per_1")] + born[1:] +
+                                [self.asked("per_2", session="ses_kid0")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear"])
+        ends = [step for number in range(cap) for step in (
+            {"route": {"type": "session", "sessionID": f"ses_{number}"}},
+            self.event("session.execution.failed", f"ses_{number}", error={"message": f"e{number}"}))]
+        failed = self.event("session.execution.failed", self.ROOT, error={"message": "SLOW"})
+        back = {"route": {"type": "session", "sessionID": self.ROOT}}
+        calls = self.run_plugin([failed] + ends + [back, self.event("session.execution.failed", self.ROOT,
+                                                                    error={"message": "again"})], settle=False)
+        self.assertEqual([call.split(" ")[-1] for call in calls], ["SLOW", "over", "again"])
+
+    PHONE_AT_ONCE = PHONE.replace("sleep 0.3; ", "")
+
+    def kinds(self, calls):
+        return [call.split("|")[1] for call in calls]
+
+    def test_a_subagents_question_ends_with_the_subagents_own_turn(self):
+        """The end of a subagent's turn names the subagent, not the root."""
+        done_other = self.event("session.execution.succeeded", self.OTHER)
+        for end in ("succeeded", "failed", "interrupted"):
+            with self.subTest(end):
+                calls = self.run_plugin(self.other_too() + [
+                    self.asked("per_1", session=self.KID), self.event(f"session.execution.{end}", self.KID),
+                    done_other], baran=self.PHONE_AT_ONCE)
+                # The question is off, and it no longer holds another session's "finished" back.
+                self.assertEqual(self.kinds(calls), ["send", "clear", "notify"])
+                self.assertEqual(self.on_the_phone(), "Finished and is waiting for you.")
+        # The root's own turn ending says nothing of a subagent that still asks.
+        for end in ("succeeded", "failed", "interrupted"):
+            with self.subTest("root " + end):
+                calls = self.run_plugin([self.asked("per_1", session=self.KID),
+                                         self.event(f"session.execution.{end}", self.ROOT)],
+                                        running=[self.KID], baran=self.PHONE_AT_ONCE)
+                self.assertEqual(self.kinds(calls), ["send"])
+                self.assertEqual(self.on_the_phone(), "Needs permission: shell")
+
+    def test_a_permission_request_of_a_turn_cut_short_comes_off(self):
+        """opencode sends no reply event for it: the end of the turn is all there is."""
+        for session in (self.ROOT, self.KID):
+            for end in ("interrupted", "failed"):
+                with self.subTest(session=session, end=end):
+                    calls = self.run_plugin([self.asked("per_1", session=session),
+                                             self.event(f"session.execution.{end}", session, reason="user")],
+                                            baran=self.PHONE_AT_ONCE)
+                    self.assertEqual(self.kinds(calls)[:2], ["send", "clear"])
+                    self.assertNotIn("Needs permission", self.on_the_phone())
+
+    def test_however_many_questions_only_the_one_on_the_phone_is_cleared(self):
+        asks = [self.asked(f"per_{number}", f"n{number}") for number in range(250)]
+        # The newest is answered: it is the one on the phone.
+        calls = self.run_plugin(asks + [self.replied("per_249")], settle=False, baran=self.PHONE)
+        self.assertEqual(self.kinds(calls), ["send", "clear"])
+        self.assertEqual(self.on_the_phone(), "")
+        # Older ones are answered, the very first too: the newest stays, no clear goes out.
+        for answered in (0, 1, 49, 50, 248):
+            with self.subTest(answered=answered):
+                calls = self.run_plugin(asks + [self.replied(f"per_{answered}")], settle=False, baran=self.PHONE)
+                self.assertEqual(self.kinds(calls), ["send", "send"])
+                self.assertEqual(self.on_the_phone(), "Needs permission: n249")
+        calls = self.run_plugin(asks + [self.replied(f"per_{number}") for number in range(249)],
+                                settle=False, baran=self.PHONE)
+        self.assertEqual(self.on_the_phone(), "Needs permission: n249")
+
+    def test_known_limit_the_newer_of_two_questions_answered_first_leaves_the_phone_empty(self):
+        """Limit d1 (README): the older question still waits, and nothing says so
+        on the phone. It was replaced there when the newer one was sent."""
+        calls = self.run_plugin([self.asked("per_old", "old"), self.asked("per_new", "new"), self.replied("per_new")],
+                                baran=self.PHONE_AT_ONCE)
+        self.assertEqual(self.kinds(calls), ["send", "send", "clear"])
+        self.assertEqual(self.on_the_phone(), "")
+        # The older one's answer then takes nothing off: a newer push would stay.
+        calls = self.run_plugin([self.asked("per_old", "old"), self.asked("per_new", "new"), self.replied("per_new"),
+                                 self.event("session.execution.succeeded", self.ROOT), self.replied("per_old")],
+                                baran=self.PHONE_AT_ONCE)
+        self.assertEqual(self.kinds(calls), ["send", "send", "clear", "notify"])
+
+    def test_every_step_from_what_the_phone_shows(self):
+        """What is on the phone x the next event -> the calls made. A clear
+        goes out only in the cells where the event ends what the phone shows;
+        an empty cell leaves the phone as it was."""
+        root, kid, other = self.ROOT, self.KID, self.OTHER
+        error = {"message": "No credit"}
+        states = {  # name: (the events that lead there, what the phone shows)
+            "nothing": ([], ""),
+            "root asks A": ([self.asked("A", "A")], "Needs permission: A"),
+            "subagent asks K": ([self.asked("K", "K", kid)], "Needs permission: K"),
+            "root finished": ([self.event("session.execution.succeeded", root)], "Finished and is waiting for you."),
+        }
+        table = [  # event, then the calls in each state, in the order of `states`
+            (self.asked("O", "O", other), "send", "send", "send", "send"),
+            (self.asked("N", "N", "ses_never_shown"), "", "", "", ""),
+            (self.replied("A"), "", "clear", "", ""),
+            (self.replied("K", kid), "", "", "clear", ""),
+            (self.replied("older"), "", "", "", ""),
+            (self.event("form.replied", root, id="A"), "", "", "", ""),
+            (self.event("form.cancelled", kid, id="K"), "", "", "", ""),
+            (self.event("session.execution.started", root), "", "", "", "clear"),
+            (self.event("session.execution.succeeded", root), "notify", "clear notify", "", "notify"),
+            (self.event("session.execution.failed", root, error=error), "notify", "clear notify", "", ""),
+            (self.event("session.execution.interrupted", root), "", "clear", "", "clear"),
+            (self.event("session.deleted", root), "", "clear", "", "clear"),
+            (self.event("session.execution.started", kid), "", "", "", ""),
+            (self.event("session.execution.succeeded", kid), "", "", "clear", ""),
+            (self.event("session.execution.failed", kid, error=error), "", "", "clear", ""),
+            (self.event("session.execution.interrupted", kid), "", "", "clear", ""),
+            (self.event("session.deleted", kid), "", "", "clear", ""),
+            (self.event("session.execution.started", other), "", "", "", ""),
+            (self.event("session.execution.succeeded", other), "notify", "", "", "notify"),
+            (self.event("session.execution.failed", other, error=error), "notify", "", "", "notify"),
+            (self.event("session.execution.interrupted", other), "", "", "", ""),
+            (self.event("session.deleted", other), "", "", "", ""),
+        ]
+        after = {"send": "Needs permission: O", "clear": ""}
+        for event, *cells in table:
+            for (name, (before, shown)), cell in zip(states.items(), cells):
+                with self.subTest(state=name, event=event["type"], session=event["data"].get("sessionID")):
+                    calls = self.run_plugin(self.other_too() + before + [event], baran=self.PHONE_AT_ONCE)
+                    self.assertEqual(" ".join(self.kinds(calls)[len(before):]), cell)
+                    last = cell.split(" ")[-1]
+                    if last == "notify":
+                        self.assertRegex(self.on_the_phone(), "^(Finished and is waiting for you.|Stopped: No credit)$")
+                    else:
+                        self.assertEqual(self.on_the_phone(), after.get(last, shown))
+
+    def test_the_error_of_a_stopped_turn_is_one_short_line_without_secrets(self):
+        home = os.path.expanduser("~")
+        fixed = "Stopped with an error."
+        long = "word " * 60
+        cases = [
+            ("No  credit\n left\t today", "Stopped: No credit left today"),
+            (long, "Stopped: " + long[:120]),
+            (f"cannot read {home}/notes.txt, nor {home}/a.md", "Stopped: cannot read ~/notes.txt, nor ~/a.md"),
+            ("key " + "a1B2" * 5 + "abc refused", "Stopped: key " + "a1B2" * 5 + "abc refused"),
+            ("key " + "a1B2" * 6 + " refused", fixed),
+            ("key " + "a_B-c+D/e=" * 3 + " refused", fixed),
+            ("key sk-ab12 refused", fixed),
+            ("token ghp_ab12 expired", fixed),
+            ("sent Authorization: Bearer ab12", fixed),
+            ("bad key -----BEGIN PRIVATE KEY-----", fixed),
+            # Looked for in the whole message, not only in the part that is sent.
+            (long + "sk-ab12", fixed),
+            # A long path reads like a credential too: the home folder is not what gives it away.
+            (f"no such file {home}/a.md", "Stopped: no such file ~/a.md"),
+            ("no such file /srv/projects/weather-station/src", fixed),
+            ("", fixed),
+        ]
+        events = [step for message, _ in cases for step in (
+            self.event("session.execution.failed", self.ROOT, error={"message": message}),
+            self.event("session.execution.started", self.ROOT))]
+        calls = self.run_plugin(events)
+        self.assertEqual([call.split("|")[-1] for call in calls if "|notify|" in call], [body for _, body in cases])
+        self.assertEqual(self.run_plugin([self.event("session.execution.failed", self.ROOT, error=None)]),
+                         ["push|notify|opencode · weather|" + fixed])
+
+    def test_an_error_inside_the_plugin_or_the_sender_does_not_reach_opencode(self):
+        broken = {"id": "evt_x", "type": "form.created", "data": {"form": {"id": "frm_9", "sessionID": self.ROOT,
+                                                                             "fields": "not a list", "title": 7}}}
+        # A zero byte in an argument makes node refuse to start the call at all.
+        calls = self.run_plugin([broken, {"type": "permission.asked"}, {"type": "session.execution.succeeded", "data": 5},
+                                 self.asked("per_0", "zero\0byte"), self.replied("per_0"), self.asked("per_1")])
+        # The call that could not start still counts as the newest question:
+        # its answer clears (the known limit of two open questions).
+        self.assertEqual([call.split("|")[-1] for call in calls],
+                         ["Has a question for you.", "opencode · weather", "Needs permission: shell"])
+        # A send that failed holds nothing back: not the clear, not the next question.
+        calls = self.run_plugin([self.asked("per_1", "FAIL"), self.replied("per_1"), self.asked("per_2", "FAIL"),
+                                 self.asked("per_3"), self.asked("per_1", "FAIL")])
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "send", "send", "send"])
+        calls = self.run_plugin([self.asked("per_1", "FAIL"), self.replied("per_1"), self.asked("per_2")], settle=False)
+        self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "send"])
+        # No baran at the path the plugin was installed with.
+        self.assertEqual(self.run_plugin([self.asked("per_1"), self.replied("per_1")], baran=None), [])
 
 
 if __name__ == "__main__":

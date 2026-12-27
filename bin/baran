@@ -15,7 +15,7 @@
   baran fetch DIR...             fetch upstream there, when git_fetch is on
   baran stats [--json]           CPU, memory, network, disk and the busiest processes
   baran ports [--json]           dev servers: ports your processes listen on
-  baran integrate claude|codex|hermes|pi|antigravity  set up (or --remove) the agent hooks
+  baran integrate claude|codex|hermes|pi|antigravity|opencode  set up (or --remove) the agent hooks
   baran fix herdr                one-tap fixes the app offers
   baran attach [SESSION]         attach to a herdr session; on a Mac over SSH its
                                  server is started in the GUI session (Keychain)
