@@ -3,6 +3,11 @@
 The Baran app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
 
+## 0.3.32
+
+- opencode 2.x agents can notify your phone: run `baran integrate opencode` once and restart opencode. You get a push when the agent asks a question, asks for permission, finishes its turn or stops with an error; the push of a question or permission goes away after you answer
+- A push now carries its own id, so the answer to one question removes only that notification and not a newer one from the same terminal. Older versions of the app keep working as before
+
 ## 0.3.31
 
 - The Antigravity (`agy`) status line keeps each conversation's context share for the Baran app, so an `agy` chat can show the exact percentage instead of tokens: only the share, the window size and the time are kept, in `~/.config/baran/agy-context/`, readable by you alone, at most 200 conversations and 30 days
