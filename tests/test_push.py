@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -299,6 +300,168 @@ class ClearTest(unittest.TestCase):
         self.assertEqual((message["k"], message["h"], message["p"]), ("clear", "HOST", "w1:p1"))
 
 
+class NotificationIdTest(unittest.TestCase):
+    """`--id` names a push: it rides in the box, is kept with the waiting
+    note, and a clear that names another one leaves the newer push alone."""
+
+    def setUp(self):
+        import seal
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        with open(os.path.join(self.folder.name, "devices.json"), "w") as out:
+            json.dump([{"relay": "https://r", "id": "a", "secret": "s", "key": "AA==", "host": "HOST"}], out)
+        self.boxes, self.requests = [], []
+
+        def curl(command, **kwargs):
+            self.requests.append(command[-1].rsplit("/", 1)[-1])
+            return mock.Mock(stdout="\n200", stderr="", returncode=0)
+
+        for patch in (mock.patch.object(push, "BASE", self.folder.name),
+                      mock.patch.object(push, "quiet", return_value=False),
+                      mock.patch.object(push, "at_the_mac", return_value=False),
+                      mock.patch.object(seal, "seal", side_effect=lambda key, text: self.boxes.append(json.loads(text)) or b"box"),
+                      mock.patch.object(push.subprocess, "run", side_effect=curl),
+                      mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "HERDR_SOCKET_PATH": ""})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_push(self, *words):
+        self.assertEqual(push.main(["push.py", *words]), 0)
+
+    def waiting(self):
+        folder = os.path.join(self.folder.name, "waiting")
+        notes = os.listdir(folder) if os.path.isdir(folder) else []
+        self.assertLessEqual(len(notes), 1)
+        if not notes:
+            return None
+        with open(os.path.join(folder, notes[0])) as note:
+            return json.load(note)
+
+    def test_send_and_notify_put_the_id_in_the_box_and_in_the_waiting_note(self):
+        self.run_push("send", "--id", "form:frm_1", "--kind", "ask", "T", "B")
+        self.assertEqual(self.boxes, [{"t": "T", "b": "B", "k": "ask", "n": "form:frm_1", "h": "HOST", "p": "w1:p1"}])
+        self.assertEqual(self.waiting()["id"], "form:frm_1")
+        self.run_push("send", "--kind", "ask", "--id", "permission:per.2", "T", "B")
+        self.assertEqual((self.boxes[-1]["k"], self.boxes[-1]["n"]), ("ask", "permission:per.2"))
+        self.run_push("notify", "--id", "done:evt-3", "T", "B")
+        self.assertEqual(self.boxes[-1], {"t": "T", "b": "B", "n": "done:evt-3", "h": "HOST", "p": "w1:p1"})
+        self.assertEqual(self.waiting()["id"], "done:evt-3")
+        self.assertEqual(self.requests, ["push"] * 3)
+
+    def test_without_an_id_nothing_changes(self):
+        self.run_push("send", "--id", "form:frm_1", "T", "B")
+        self.run_push("send", "--kind", "ask", "T", "B")
+        self.assertEqual(self.boxes[-1], {"t": "T", "b": "B", "k": "ask", "h": "HOST", "p": "w1:p1"})
+        # The note is the one of the newest push: the older id is gone with it.
+        self.assertEqual(sorted(self.waiting()), ["agent_id", "at", "devices", "session_id", "title", "tool"])
+        self.run_push("notify", "T", "B")
+        self.assertEqual(self.boxes[-1], {"t": "T", "b": "B", "h": "HOST", "p": "w1:p1"})
+        # Two words after `send` are a title and a body, whatever they are.
+        self.run_push("send", "--id", "x")
+        self.assertEqual((self.boxes[-1]["t"], self.boxes[-1]["b"]), ("--id", "x"))
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(push.main(["push.py", "send", "--kind", "ask", "T"]), 2)
+            self.assertEqual(push.main(["push.py", "clear", "--id", "x"]), 2)
+            self.assertEqual(push.main(["push.py", "clear", "--kind", "ask", "T"]), 2)
+
+    def test_an_id_that_does_not_fit_is_left_out(self):
+        for bad in ("x" * 65, "", "a b", "a/b", "ключ", "a|b", "a\n"):
+            self.run_push("send", "--id", bad, "T", "B")
+            self.assertEqual(self.boxes[-1], {"t": "T", "b": "B", "h": "HOST", "p": "w1:p1"}, bad)
+            self.assertNotIn("id", self.waiting())
+        self.run_push("send", "--id", "x" * 64, "T", "B")
+        self.assertEqual(self.boxes[-1]["n"], "x" * 64)
+        # A clear with such an id is a clear without one.
+        self.run_push("clear", "--id", "a b", "T")
+        self.assertEqual(self.boxes[-1], {"t": "T", "b": "", "k": "clear", "h": "HOST", "p": "w1:p1"})
+        self.assertIsNone(self.waiting())
+
+    def test_a_clear_with_the_same_id_clears_and_names_it(self):
+        self.run_push("send", "--id", "form:frm_1", "T", "B")
+        self.run_push("clear", "--id", "form:frm_1", "T")
+        self.assertEqual(self.boxes[-1], {"t": "T", "b": "", "k": "clear", "n": "form:frm_1", "h": "HOST", "p": "w1:p1"})
+        self.assertEqual(self.requests, ["push", "clear"])
+        self.assertIsNone(self.waiting())
+
+    def test_a_push_of_another_integration_is_cleared_the_old_way(self):
+        # opencode's push, then pi's from the same pane, then opencode's answer:
+        # pi's is what the phone shows, and it has no id to be named by.
+        self.run_push("send", "--id", "form:frm_1", "opencode · x", "B")
+        self.run_push("send", "pi · x", "B")
+        self.run_push("clear", "--id", "form:frm_1", "opencode · x")
+        self.assertEqual(self.boxes[-1], {"t": "pi · x", "b": "", "k": "clear", "h": "HOST", "p": "w1:p1"})
+        self.assertEqual(self.requests, ["push", "push", "clear"])
+        self.assertIsNone(self.waiting())
+        # pi's own clear then finds nothing left to do.
+        self.run_push("clear", "pi · x")
+        self.assertEqual(len(self.requests), 3)
+
+    def test_a_damaged_id_in_the_waiting_note_counts_as_none(self):
+        for bad in (7, ["form:frm_2"], "a b", "x" * 65):
+            self.run_push("send", "--id", "form:frm_2", "T", "B")
+            folder = os.path.join(self.folder.name, "waiting")
+            path = os.path.join(folder, os.listdir(folder)[0])
+            damaged = {**self.waiting(), "id": bad}
+            with open(path, "w") as note:
+                json.dump(damaged, note)
+            self.run_push("clear", "--id", "form:frm_1", "T")
+            self.assertEqual(self.boxes[-1], {"t": "T", "b": "", "k": "clear", "h": "HOST", "p": "w1:p1"}, bad)
+            self.assertIsNone(self.waiting(), bad)
+
+    def test_a_named_send_that_is_held_back_says_so_and_an_unnamed_one_exits_as_ever(self):
+        named = ["--id", "done:evt_1"]
+        # The Mac in use and no phone that wants to hear anyway.
+        with mock.patch.object(push, "at_the_mac", return_value=True):
+            self.assertEqual(push.main(["push.py", "notify", *named, "T", "B"]), 3)
+            self.assertEqual(push.main(["push.py", "notify", "T", "B"]), 0)
+        # The quiet settings.
+        with mock.patch.object(push, "quiet", return_value=True):
+            self.assertEqual(push.main(["push.py", "send", *named, "T", "B"]), 3)
+            self.assertEqual(push.main(["push.py", "send", "T", "B"]), 0)
+        # No phone set up.
+        os.remove(os.path.join(self.folder.name, "devices.json"))
+        self.assertEqual(push.main(["push.py", "send", *named, "T", "B"]), 3)
+        self.assertEqual(push.main(["push.py", "send", "T", "B"]), 0)
+        self.assertEqual((self.requests, self.waiting()), ([], None))
+
+    def test_an_option_without_a_title_and_a_body_fails_as_it_did(self):
+        with mock.patch("sys.stderr", io.StringIO()):
+            for command in ("send", "notify"):
+                self.assertEqual(push.main(["push.py", command, "--kind", "BODY"]), 2)
+                self.assertEqual(push.main(["push.py", command, "--kind", "ask", "--id", "x", "T"]), 2)
+        self.assertEqual(self.requests, [])
+        # What `--kind` took before `--id` came, it takes now.
+        for words in (["--kind", "BODY"], ["--kind", "ask", "T"], ["--kind", "ask", "T", "B"], ["T", "B"],
+                      ["--kind", "a", "--kind", "b"], ["--kind", "a", "--id", "b"], ["--kind"], []):
+            kind, ident, rest = push.split_options(words)
+            self.assertEqual((kind, rest, ident), (*push.split_kind(words), None), words)
+
+    def test_a_clear_with_another_id_leaves_the_newer_push(self):
+        self.run_push("send", "--id", "form:frm_2", "T", "B")
+        before = self.waiting()
+        self.run_push("clear", "--id", "form:frm_1", "T")
+        self.assertEqual(self.requests, ["push"])
+        self.assertEqual(self.waiting(), before)
+        self.run_push("clear", "--id", "form:frm_2", "T")
+        self.assertEqual(self.requests, ["push", "clear"])
+
+    def test_a_clear_without_an_id_clears_whatever_waits(self):
+        for sent in (["--id", "form:frm_1"], []):
+            self.run_push("send", *sent, "T", "B")
+            self.run_push("clear", "T")
+            self.assertEqual(self.boxes[-1], {"t": "T", "b": "", "k": "clear", "h": "HOST", "p": "w1:p1"})
+            self.assertIsNone(self.waiting())
+        self.assertEqual(self.requests, ["push", "clear"] * 2)
+        # Nothing waits: nothing is asked of the relay, with an id or without.
+        self.run_push("clear", "T")
+        self.run_push("clear", "--id", "form:frm_1", "T")
+        self.assertEqual(len(self.requests), 4)
+
+    def test_the_direct_path_has_no_id(self):
+        self.assertEqual(json.loads(push.direct_payload("T", "B")), {"aps": {"alert": {"title": "T", "body": "B"},
+                                                                           "sound": "default"}})
+
+
 class HermesClearTest(unittest.TestCase):
     def setUp(self):
         import importlib.util
@@ -459,13 +622,9 @@ def log(*words):
 push.BASE = os.environ["BASE"]
 push.quiet = lambda kind: False
 push.at_the_mac = lambda: False
-push.send_relayed = lambda device, title, body, kind=None: (log("sent", pane, body), (True, False))[1]
-push.clear_relayed = lambda device, title: log("cleared", pane)
-kind, rest = push.split_kind(sys.argv[3:])
-if sys.argv[2] == "clear":
-    push.clear(sys.argv[3])
-else:
-    getattr(push, sys.argv[2])(*rest, kind=kind)
+push.send_relayed = lambda device, title, body, kind=None, ident=None: (log("sent", pane, body), (True, False))[1]
+push.clear_relayed = lambda device, title, ident=None: log("cleared", pane)
+push.main(sys.argv[1:])
 """
 
 
@@ -485,6 +644,9 @@ class OpencodePluginTest(unittest.TestCase):
              "*) printf '%s\\n' \"$*\" > \"$CALLS.shown\";;\nesac\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\n")
     # The same with the Mac in use: `baran push notify` sends nothing.
     PHONE_AT_THE_MAC = PHONE.replace("*) printf", "notify) ;;\n*) printf")
+    # The real `baran push` with the Mac in use, its calls logged and its exit code kept.
+    HOST_AT_THE_MAC = OPENCODE_HOST.replace("at_the_mac = lambda: False", "at_the_mac = lambda: True").replace(
+        "push.main(sys.argv[1:])", "log(*sys.argv[1:])\nsys.exit(push.main(sys.argv[1:]))")
 
     def run_plugin(self, events, route=None, messages=None, running=(), settle=True, baran=BARAN, panes=("w1:p1",),
                    abandon=False):
@@ -518,9 +680,11 @@ class OpencodePluginTest(unittest.TestCase):
             self.assertEqual(terminal.returncode, 0, errors)
         try:
             with open(self.log) as calls:
-                return calls.read().splitlines()
+                self.named = calls.read().splitlines()
         except OSError:
-            return []
+            self.named = []
+        # `self.named` has the calls as they were made, with their `--id`.
+        return [re.sub(r"\|--id\|[^|]*", "", call) for call in self.named]
 
     def event(self, kind, session=None, **data):
         """Every opencode event has its own id, the same in every terminal."""
@@ -965,6 +1129,58 @@ class OpencodePluginTest(unittest.TestCase):
         self.assertEqual([call.split("|")[1] for call in calls], ["send", "clear", "send"])
         # No baran at the path the plugin was installed with.
         self.assertEqual(self.run_plugin([self.asked("per_1"), self.replied("per_1")], baran=None), [])
+
+    def test_every_push_has_its_id_and_its_clear_names_the_same(self):
+        form = {"id": "frm_1", "sessionID": self.ROOT, "title": "Which?"}
+        done = self.event("session.execution.succeeded", self.ROOT)
+        failed = self.event("session.execution.failed", self.ROOT, error={"message": "x"})
+        start = lambda: self.event("session.execution.started", self.ROOT)  # noqa: E731
+        self.run_plugin([self.event("form.created", form=form), self.event("form.replied", self.ROOT, id="frm_1"),
+                         self.asked("per_1"), self.replied("per_1"), done, start(), failed, start()])
+        title = "opencode · weather"
+        self.assertEqual(self.named, [
+            f"push|send|--id|form:frm_1|--kind|ask|{title}|Asks: Which?", f"push|clear|--id|form:frm_1|{title}",
+            f"push|send|--id|permission:per_1|--kind|ask|{title}|Needs permission: shell",
+            f"push|clear|--id|permission:per_1|{title}",
+            f"push|notify|--id|done:{done['id']}|{title}|Finished and is waiting for you.",
+            f"push|clear|--id|done:{done['id']}|{title}",
+            f"push|notify|--id|error:{failed['id']}|{title}|Stopped: x", f"push|clear|--id|error:{failed['id']}|{title}"])
+
+    def test_an_id_baran_would_not_take_is_shortened_the_same_for_the_push_and_its_clear(self):
+        import hashlib
+        for name in ("per " + "x" * 80, "per/1", "p" * 54):
+            self.run_plugin([self.asked(name), self.replied(name)])
+            sent, cleared = (call.split("|") for call in self.named)
+            short = "permission:" + hashlib.sha256(name.encode()).hexdigest()[:40]
+            self.assertEqual((sent[2:4], cleared[1:4]), (["--id", short], ["clear", "--id", short]), name)
+            self.assertIsNotNone(push.valid_id(short))
+        # The longest that fits goes as it is; an event without an id names nothing.
+        self.run_plugin([self.asked("p" * 53)])
+        self.assertEqual(self.named[0].split("|")[3], "permission:" + "p" * 53)
+        calls = self.run_plugin([{"type": "session.execution.succeeded", "data": {"sessionID": self.ROOT}},
+                                 self.event("session.execution.started", self.ROOT)])
+        self.assertEqual(self.named, calls)
+        self.assertEqual([call.split("|")[1] for call in calls], ["notify", "clear"])
+
+    def test_the_clear_names_the_push_that_ran_not_the_one_that_gave_way(self):
+        # per_2's send gave way to the clear: per_1 is what the host has waiting.
+        self.run_plugin([self.asked("per_1", "SLOW"), self.asked("per_2"), self.replied("per_2")], settle=False)
+        self.assertEqual([call.split("|")[1:4] for call in self.named if call != "over"],
+                         [["send", "--id", "permission:per_1"], ["clear", "--id", "permission:per_1"]])
+        # After a send that failed nobody knows what waits: the clear names nothing.
+        self.run_plugin([self.asked("per_1"), self.asked("per_2", "FAIL"), self.replied("per_2")])
+        self.assertEqual(self.named[-1], "push|clear|opencode · weather")
+        # With the real `baran push` behind it: the push that ran is taken off.
+        calls = self.run_plugin([self.asked("per_1", "one"), {"settle": True}, self.asked("per_2", "two"),
+                                 self.replied("per_2"), {"settle": True}, self.asked("per_3", "three"),
+                                 self.replied("per_3")], baran=OPENCODE_HOST, settle=True)
+        self.assertEqual([call.split("|")[0] for call in calls], ["sent", "sent", "cleared", "sent", "cleared"])
+
+    def test_a_push_that_baran_held_back_is_not_what_the_clear_names(self):
+        self.run_plugin([self.event("session.execution.succeeded", self.ROOT),
+                         self.event("session.execution.started", self.ROOT)], baran=self.HOST_AT_THE_MAC)
+        self.assertEqual([call.split("|")[:3] for call in self.named],
+                         [["push", "notify", "--id"], ["push", "clear", "opencode · weather"]])
 
 
 if __name__ == "__main__":

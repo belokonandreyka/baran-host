@@ -195,7 +195,17 @@ it knows the herdr pane it is in. It pushes four events: a question form
 (`form.created`), a permission request (`permission.asked`), the opening of
 the reply when a turn finishes (`session.execution.succeeded`), and a turn
 that stops with an error (`session.execution.failed`: `Stopped: ...`, once,
-and no "finished" push for that turn). An interruption is not told. The
+and no "finished" push for that turn). An interruption is not told. Every
+push carries its own id (`baran push send|notify --id ID`: `form:<id>`,
+`permission:<id>`, `done:<event id>`, `error:<event id>`), and its clear
+(`baran push clear --id ID TITLE`) names the same one, so the app takes off
+exactly that notification. A clear that names another id than the push
+waiting from that pane does nothing: a newer push is on the phone; when
+that push has no id (another integration sent it) the clear takes it off
+as one without `--id` does. A `send|notify --id` that sent nothing (the Mac
+in use, the quiet settings, no phone to send to) exits 3, so its sender
+does not name it in a later clear; without `--id` the exit code is 0 as
+before. The
 service tells every terminal about every session. A push names the pane of
 the terminal that sends it, so a terminal pushes only for the sessions that
 were on its screen; a session that no terminal has shown (one made through

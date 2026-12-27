@@ -14,6 +14,9 @@ Apple directly and need the APNs key from the developer account here.
   baran push clear "Title"          the agent got its answer: phones take the
                                     notification off the screen (nothing is
                                     sent when no push is waiting from here)
+  baran push send|notify --id ID .. the notification's own name (64 of A-Z a-z
+  baran push clear --id ID "Title"  0-9 : . _ -): the clear takes off that one,
+                                    and does nothing when a newer one waits
   baran push claude-hook            notify, fed by a Claude Code hook on stdin
   baran push codex-hook             the same for a Codex hook (Stop, PermissionRequest)
   baran push antigravity-hook       the same for an Antigravity CLI hook
@@ -38,6 +41,7 @@ import settings
 BASE = os.path.expanduser("~/.config/baran")
 TOKEN_LIFETIME = 40 * 60  # Apple rejects tokens older than 1 h and ones renewed too often.
 AWAY_AFTER = 180  # Seconds without keyboard or mouse before the owner counts as away.
+HELD = 3  # Exit code of `send|notify --id` that sent nothing: held back, or no phone to send to.
 
 
 def b64url(data):
@@ -80,7 +84,13 @@ def provider_token(config):
     return jwt
 
 
-def sealed_message(title, body, kind=None, host=None):
+def valid_id(value):
+    """The notification id as the app takes it, or None: one that does not
+    fit is left out, never an error."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9:._-]{1,64}", value) else None
+
+
+def sealed_message(title, body, kind=None, host=None, ident=None):
     """What goes in the box: the relay never sees the kind either, and older
     apps skip the keys they do not know. Every push says where it came from
     (the app's id of this host, the herdr pane and socket the hook runs in):
@@ -89,6 +99,9 @@ def sealed_message(title, body, kind=None, host=None):
     message = {"t": title, "b": body[:300]}
     if kind:
         message["k"] = kind
+    if valid_id(ident):
+        # The app takes off exactly this notification when a clear names it.
+        message["n"] = ident
     pane = os.environ.get("HERDR_PANE_ID")
     # A herdr-core terminal: its address, and "hc" where the socket goes.
     core = None if pane else os.environ.get("HC_TERMINAL_ID")
@@ -109,11 +122,11 @@ def direct_payload(title, body, kind=None):
     return json.dumps({"aps": aps}, ensure_ascii=False)
 
 
-def send_relayed(device, title, body, kind=None):
+def send_relayed(device, title, body, kind=None, ident=None):
     """(sent, gone): seals the text with the phone's key and hands it to the relay."""
     import seal
     key = base64.b64decode(device["key"])
-    box = seal.seal(key, sealed_message(title, body, kind, device.get("host")).encode())
+    box = seal.seal(key, sealed_message(title, body, kind, device.get("host"), ident).encode())
     request = json.dumps({"sealed": base64.b64encode(box).decode()})
     result = subprocess.run(
         ["curl", "-sS", "--max-time", "15", "-o", "-", "-w", "\n%{http_code}",
@@ -170,33 +183,40 @@ def quiet(kind):
     return values["quiet_subagents"] and nested()
 
 
-def send(title, body, only_always=False, kind=None, tool=None, session_id=None, agent_id=None):
+def send(title, body, only_always=False, kind=None, tool=None, session_id=None, agent_id=None, ident=None):
     """`only_always`: just the phones that asked to hear even while the Mac is in use.
     `kind` "ask": the agent waits for an answer, not just finished.
-    `tool`: the tool whose permission is asked for, for `clear`."""
+    `tool`: the tool whose permission is asked for, for `clear`.
+    `ident`: the notification id, for the phones and for `clear`."""
+    ident = valid_id(ident)
+    named = {"ident": ident} if ident else {}
+    # Nothing went out and nothing failed: a caller that named its push is
+    # told so and must not count it as waiting; one without an id gets 0
+    # as ever.
+    held = HELD if ident else 0
     if quiet(kind):
-        return 0
+        return held
     try:
         devices = json.load(open(os.path.join(BASE, "devices.json")))
     except (OSError, ValueError):
-        return 0
+        return held
     if only_always:
         devices = [d for d in devices if d.get("always")]
     if kind != "ask":
         # Phones that want only questions and permission requests.
         devices = [d for d in devices if not d.get("asks_only")]
     if not devices:
-        return 0
+        return held
     gone, failed, reached = [], 0, []
     for device in [d for d in devices if d.get("relay")]:
-        sent, lost = send_relayed(device, title, body, kind)
+        sent, lost = send_relayed(device, title, body, kind, **named)
         failed += not sent
         if sent:
             reached.append(device["id"])
         if lost:
             gone.append(device["id"])
     if reached:
-        remember(title, tool, reached, session_id=session_id, agent_id=agent_id)
+        remember(title, tool, reached, session_id=session_id, agent_id=agent_id, **named)
     direct = [d for d in devices if d.get("token") and not d.get("relay")]
     try:
         config = json.load(open(os.path.join(BASE, "apns.json"))) if direct else None
@@ -239,7 +259,7 @@ def waiting_file(title, session_id=None):
     return os.path.join(BASE, "waiting", hashlib.sha256(key.encode()).hexdigest()[:24])
 
 
-def remember(title, tool=None, devices=None, session_id=None, agent_id=None):
+def remember(title, tool=None, devices=None, session_id=None, agent_id=None, ident=None):
     """A push from here is on the phones until `clear` takes it off.
     `devices`: the ids of the phones it reached; only they are told to drop
     it. iOS delivers few silent pushes an hour, and one spent on a phone
@@ -254,17 +274,17 @@ def remember(title, tool=None, devices=None, session_id=None, agent_id=None):
         reached = sorted(set(earlier) | set(devices or []))
         with open(path, "w") as out:
             json.dump({"title": title, "tool": tool, "at": int(time.time()), "devices": reached,
-                       "session_id": session_id, "agent_id": agent_id}, out)
+                       "session_id": session_id, "agent_id": agent_id, **({"id": ident} if ident else {})}, out)
     except OSError:
         pass
 
 
-def clear_relayed(device, title):
+def clear_relayed(device, title, ident=None):
     """Asks the relay for a silent push; a relay or phone that does not know
     it changes nothing here, and no phone is forgotten over it."""
     import seal
     key = base64.b64decode(device["key"])
-    box = seal.seal(key, sealed_message(title, "", "clear", device.get("host")).encode())
+    box = seal.seal(key, sealed_message(title, "", "clear", device.get("host"), ident).encode())
     subprocess.run(
         ["curl", "-sS", "--max-time", "10", "-o", os.devnull,
          "-H", "content-type: application/json",
@@ -273,11 +293,15 @@ def clear_relayed(device, title):
         input=json.dumps({"sealed": base64.b64encode(box).decode()}), capture_output=True, text=True)
 
 
-def clear(title, tool=None, session_id=None, agent_id=None, match_agent=False):
+def clear(title, tool=None, session_id=None, agent_id=None, match_agent=False, ident=None):
     """The agent that pushed from here has its answer (answered at the
     computer or from one of the phones): the phones drop the notification.
     `tool`: the tool that just ran; a push that waits on another tool's
-    permission stays."""
+    permission stays.
+    `ident`: the notification that is over; a push with another id is a
+    newer one and stays. A push kept without an id (another integration's,
+    or a damaged note) is taken off the old way, by its pane alone."""
+    ident = valid_id(ident)
     path = waiting_file(title, session_id)
     try:
         waiting = json.load(open(path))
@@ -297,6 +321,10 @@ def clear(title, tool=None, session_id=None, agent_id=None, match_agent=False):
         return 0
     if tool and waiting.get("tool") and waiting["tool"] != tool:
         return 0
+    if not valid_id(waiting.get("id")):
+        ident = None
+    elif ident and waiting["id"] != ident:
+        return 0
     try:
         os.remove(path)
     except OSError:
@@ -309,7 +337,7 @@ def clear(title, tool=None, session_id=None, agent_id=None, match_agent=False):
     reached = waiting.get("devices")
     for device in devices:
         if device.get("relay") and device.get("key") and (reached is None or device.get("id") in reached):
-            clear_relayed(device, waiting.get("title") or title)
+            clear_relayed(device, waiting.get("title") or title, **({"ident": ident} if ident else {}))
     return 0
 
 
@@ -323,8 +351,8 @@ def at_the_mac():
     return idle / 1e9 < AWAY_AFTER
 
 
-def notify(title, body, kind=None):
-    return send(title, body, only_always=at_the_mac(), kind=kind)
+def notify(title, body, kind=None, ident=None):
+    return send(title, body, only_always=at_the_mac(), kind=kind, **({"ident": ident} if ident else {}))
 
 
 def excerpt(text, limit=160):
@@ -532,21 +560,46 @@ def split_kind(args):
     return None, args
 
 
-if __name__ == "__main__":
-    kind, rest = split_kind(sys.argv[2:])
-    if sys.argv[1:2] == ["send"] and len(rest) == 2:
-        sys.exit(send(rest[0], rest[1], kind=kind))
-    if sys.argv[1:2] == ["notify"] and len(rest) == 2:
-        sys.exit(notify(rest[0], excerpt(rest[1]), kind=kind))
-    if sys.argv[1:2] == ["clear"] and len(sys.argv) == 3:
-        sys.exit(clear(sys.argv[2]))
-    if sys.argv[1:2] == ["claude-hook"]:
-        sys.exit(claude_hook())
-    if sys.argv[1:2] == ["antigravity-watch"] and len(sys.argv) == 4:
-        sys.exit(antigravity_watch(sys.argv[2], sys.argv[3]))
-    if sys.argv[1:2] == ["antigravity-hook"]:
-        sys.exit(antigravity_hook())
-    if sys.argv[1:2] == ["codex-hook"]:
-        sys.exit(codex_hook())
+def split_options(args):
+    """(kind, id, the rest) for `send|notify [--kind KIND] [--id ID] TITLE BODY`,
+    the options in either order, each once. `--kind` is read as it always
+    was; `--id` only while a title and a body are left after it, so every
+    older call means, or fails, as it did."""
+    kind = ident = None
+    seen = set()
+    while args and args[0] not in seen:
+        if args[0] == "--kind" and len(args) >= 2:
+            kind = args[1]
+        elif args[0] == "--id" and len(args) >= 4:
+            ident = args[1]
+        else:
+            break
+        seen.add(args[0])
+        args = args[2:]
+    return kind, ident, args
+
+
+def main(argv):
+    kind, ident, rest = split_options(argv[2:])
+    if argv[1:2] == ["send"] and len(rest) == 2:
+        return send(rest[0], rest[1], kind=kind, ident=ident)
+    if argv[1:2] == ["notify"] and len(rest) == 2:
+        return notify(rest[0], excerpt(rest[1]), kind=kind, ident=ident)
+    if argv[1:2] == ["clear"] and len(argv) == 3:
+        return clear(argv[2])
+    if argv[1:3] == ["clear", "--id"] and len(argv) == 5:
+        return clear(argv[4], ident=argv[3])
+    if argv[1:2] == ["claude-hook"]:
+        return claude_hook()
+    if argv[1:2] == ["antigravity-watch"] and len(argv) == 4:
+        return antigravity_watch(argv[2], argv[3])
+    if argv[1:2] == ["antigravity-hook"]:
+        return antigravity_hook()
+    if argv[1:2] == ["codex-hook"]:
+        return codex_hook()
     print(__doc__, file=sys.stderr)
-    sys.exit(2)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

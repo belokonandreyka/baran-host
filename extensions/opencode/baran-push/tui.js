@@ -18,6 +18,7 @@
 // ~/.config/opencode/plugins/baran-push/, which fills in the path below.
 // opencode loads every folder there as a terminal (TUI) plugin by its tui.js.
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 
@@ -42,6 +43,16 @@ function stopped(error) {
   } catch {}
   if (home.length > 1) text = text.split(home).join("~");
   return text && !SECRET.test(text) ? `Stopped: ${text.slice(0, 120)}` : "Stopped with an error.";
+}
+
+// `--id` for a push by its key (`form:<id>`, `done:<event id>`): the app takes
+// off exactly that notification. A key `baran push` would not take keeps its
+// kind and gets a hash of the rest; no id at all without the event's own.
+function named(kind, id) {
+  if (typeof id !== "string" || !id) return [];
+  const key = `${kind}:${id}`;
+  if (/^[A-Za-z0-9:._-]{1,64}$/.test(key)) return ["--id", key];
+  return ["--id", `${kind}:${createHash("sha256").update(id).digest("hex").slice(0, 40)}`];
 }
 
 // Newest last; over the cap the oldest entry goes.
@@ -84,10 +95,17 @@ export default {
     // A sender that hangs holds only this slot back, never the terminal.
     let running = false;
     let next = null; // { clear: args | null, send: args | null }
+    // The id of the last send that ran: a clear names that one, since the
+    // send of what the slot held may have given way. After a send that
+    // failed the clear names none and takes off whatever is there.
+    let sent;
     const start = (args) => {
       running = true;
-      run(args).then(() => {
+      const isClear = args[0] === "clear";
+      if (isClear && sent) args = ["clear", "--id", sent, args[1]];
+      run(args).then((code) => {
         running = false;
+        sent = !isClear && code === 0 && args[1] === "--id" ? args[2] : undefined;
         if (!next) return;
         const { clear, send } = next;
         next = clear && send ? { clear: null, send } : null;
@@ -108,9 +126,9 @@ export default {
     // when what the slot holds is over; a question that an earlier push
     // replaced is not counted, so its answer clears nothing.
     let slot; // { key, session } | { session } | undefined
-    const ask = (key, session, body) => {
-      slot = { key, session };
-      call(["send", "--kind", "ask", title(), body]);
+    const ask = (kind, id, session, body) => {
+      slot = { key: `${kind}:${id}`, session };
+      call(["send", ...named(kind, id), "--kind", "ask", title(), body]);
     };
     const off = (over) => {
       if (!slot || !over(slot)) return;
@@ -169,8 +187,8 @@ export default {
       return root !== undefined && shown.has(root);
     };
 
-    const asked = (key, sessionID, body) => {
-      if (mine(sessionID)) ask(key, sessionID, body);
+    const asked = (kind, id, sessionID, body) => {
+      if (mine(sessionID)) ask(kind, id, sessionID, body);
     };
     const replied = (name) => off((held) => held.key === name);
 
@@ -197,7 +215,7 @@ export default {
         return false;
       }
     };
-    const finished = (id, how, body) => {
+    const finished = (id, how, body, event) => {
       // A subagent's end is its parent's business, not the phone's.
       if (parentOf(id) || !mine(id)) return;
       keep(ended, id, how);
@@ -206,7 +224,7 @@ export default {
       // question is at this terminal.
       if (slot?.key !== undefined) return;
       slot = { session: id };
-      call(["notify", title(), body]);
+      call(["notify", ...named(how, event?.id), title(), body]);
     };
 
     const handlers = {
@@ -225,14 +243,14 @@ export default {
         const form = data.form ?? {};
         const field = Array.isArray(form.fields) ? form.fields[0] : undefined;
         const question = excerpt(field?.description || field?.title || form.title).slice(0, 200);
-        asked(`form:${form.id}`, form.sessionID, question ? `Asks: ${question}` : "Has a question for you.");
+        asked("form", form.id, form.sessionID, question ? `Asks: ${question}` : "Has a question for you.");
       },
       "form.replied": (data) => replied(`form:${data.id}`),
       "form.cancelled": (data) => replied(`form:${data.id}`),
       "permission.asked": (data) => {
         const what = Array.isArray(data.resources) ? data.resources.join("; ") : "";
         const detail = excerpt(`${data.action ?? ""} ${what}`).slice(0, 120);
-        asked(`permission:${data.id}`, data.sessionID, "Needs permission" + (detail ? `: ${detail}` : ""));
+        asked("permission", data.id, data.sessionID, "Needs permission" + (detail ? `: ${detail}` : ""));
       },
       "permission.replied": (data) => replied(`permission:${data.requestID}`),
       "session.execution.started": (data) => {
@@ -241,18 +259,18 @@ export default {
         off((held) => held.key === undefined && held.session === data.sessionID);
       },
       "session.execution.interrupted": (data) => off((held) => held.session === data.sessionID),
-      "session.execution.succeeded": (data) => {
+      "session.execution.succeeded": (data, event) => {
         turnOver(data.sessionID);
         // The turn that stopped with an error was told as that.
         if (ended.get(data.sessionID) === "error") return;
         // A subagent still at work wakes its parent again: not finished yet.
         if (childRunning(data.sessionID)) return;
-        finished(data.sessionID, "done", lastReply(data.sessionID) || "Finished and is waiting for you.");
+        finished(data.sessionID, "done", lastReply(data.sessionID) || "Finished and is waiting for you.", event);
       },
-      "session.execution.failed": (data) => {
+      "session.execution.failed": (data, event) => {
         turnOver(data.sessionID);
         if (ended.has(data.sessionID)) return;
-        finished(data.sessionID, "error", stopped(data.error));
+        finished(data.sessionID, "error", stopped(data.error), event);
       },
     };
 
