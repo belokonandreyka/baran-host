@@ -1,7 +1,11 @@
 # Changelog
 
-The Baran app shows the entries newer than the installed version next to its
+The Mofuro app shows the entries newer than the installed version next to its
 update button. One version per `## ` heading, one change per `- ` line.
+
+## 0.3.33
+
+- The app is now called Mofuro. The command `mofuro` works beside `baran`; nothing changes for an existing setup, and `baran` stays.
 
 ## 0.3.32
 
