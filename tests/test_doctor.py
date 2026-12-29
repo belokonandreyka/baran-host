@@ -197,7 +197,7 @@ esac
                                  ("tmux 3.2-rc", False), ("tmux 3.2", False)]:
             with self.subTest(version=version), mock.patch.dict(os.environ, {"TMUX_TEST_VERSION": version}):
                 self.assertEqual(bool(doctor.tmux_status()["tmux_warning"]), warning)
-                self.assertEqual("warning: tmux 3.2 or newer is required for Baran terminal sessions" in self.output(),
+                self.assertEqual("warning: tmux 3.2 or newer is required for Mofuro terminal sessions" in self.output(),
                                  warning)
 
     def test_running_server_counts_sessions_and_uses_only_read_commands(self):
@@ -562,7 +562,7 @@ class OpencodeTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"OPENCODE_TEST_VERSION": "1.19.6"}):
             os.remove(os.path.join(self.state, "service.json"))
             text = self.output()
-        self.assertIn("opencode 1.19.6\n  warning: opencode 2.x is required for the Baran chat\n"
+        self.assertIn("opencode 1.19.6\n  warning: opencode 2.x is required for the Mofuro chat\n"
                       "  opencode service: no service file; opencode 2.x starts it when it runs\n", text)
 
     def test_herdr_plugin_for_2_x_is_told_from_the_1_x_one(self):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side companion of the Baran iOS terminal.
+"""Host-side companion of the Mofuro iOS terminal.
 
   baran pair [options]           QR code that adds this machine to the app
   baran push send TITLE BODY     notify every registered phone
@@ -45,8 +45,14 @@ def main():
         return 0 if arguments[:1] and arguments[0] in ("-h", "--help", "help") else 2
     script = os.path.join(HERE, COMMANDS[arguments[0]])
     # Hooks are written with the path the user runs (the brew or ~/.local/bin link).
-    called = sys.argv[0] if "/" in sys.argv[0] else (shutil.which(sys.argv[0]) or sys.argv[0])
-    os.environ.setdefault("BARAN_BIN", os.path.abspath(called))
+    called = os.path.abspath(sys.argv[0] if "/" in sys.argv[0] else (shutil.which(sys.argv[0]) or sys.argv[0]))
+    if os.path.basename(called) != "baran":
+        # Hooks are recognised by "baran push ...": a mofuro link writes the baran
+        # link beside it, or this file, never its own name.
+        sibling = os.path.join(os.path.dirname(called), "baran")
+        called = sibling if os.path.realpath(sibling) == os.path.realpath(called) else os.path.realpath(__file__)
+    if os.path.basename(os.environ.get("BARAN_BIN", "")) != "baran":
+        os.environ["BARAN_BIN"] = called
     rest = arguments if COMMANDS[arguments[0]] == "doctor.py" else arguments[1:]
     if arguments == ["statusline", "--refresh-if-stale"]:
         # The app asks before it reads the limits: Codex, Copilot and Antigravity too.

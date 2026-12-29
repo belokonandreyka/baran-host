@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shows a QR code (or --text line) that adds this machine to the Baran app.
+"""Shows a QR code (or --text line) that adds this machine to the Mofuro app.
 
 Run it on the machine you want to connect to, then in the app: + → Scan QR.
 
@@ -10,7 +10,7 @@ Run it on the machine you want to connect to, then in the app: + → Scan QR.
   baran pair --port 2222 --name NAS --user me --command herdr
   baran pair --text           one line to copy instead of the QR, when the code
                               cannot be scanned: run on the phone itself (in
-                              Baran's terminal) or in a terminal too narrow for
+                              Mofuro's terminal) or in a terminal too narrow for
                               it (app: + → Paste code)
 
 By default it creates a fresh ed25519 key, appends its public half to
@@ -392,7 +392,7 @@ def seed_of(private):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="QR code (or --text line) that adds this machine to the Baran app.")
+    parser = argparse.ArgumentParser(description="QR code (or --text line) that adds this machine to the Mofuro app.")
     parser.add_argument("--host", default=None, help="address the phone connects to")
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--user", default=getpass.getuser())
@@ -429,7 +429,7 @@ def main():
     if comment:
         print(f"New key authorized in {options.authorized_keys} as \"{comment}\".")
         print("The code holds its private half: show it to your own phone only.")
-    print("In the Baran app: + → Scan QR. Cannot scan it? `baran pair --text`.")
+    print("In the Mofuro app: + → Scan QR. Cannot scan it? `baran pair --text`.")
     wipe()
     return 0
 
@@ -441,7 +441,7 @@ def show_text(code, payload, comment, authorized_keys):
     if comment:
         print(f"New key authorized in {authorized_keys} as \"{comment}\".")
         print("The line holds its private half: copy it to your own phone only.")
-    print("In the Baran app: + → Paste code.")
+    print("In the Mofuro app: + → Paste code.")
     wipe()
     return 0
 

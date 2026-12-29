@@ -1,4 +1,4 @@
-"""What works on this host for the Baran app, and the hooks it can set up.
+"""What works on this host for the Mofuro app, and the hooks it can set up.
 
   baran doctor [--json]              checks, versions and integrations
   baran integrate claude|codex|hermes|pi|antigravity|opencode           install or update one integration
@@ -694,7 +694,7 @@ def tmux_status():
             status["tmux_version"] = result.stdout.strip() or None
             found = re.fullmatch(r"tmux (?:next-)?(\d+)\.(\d+)[a-z]?(?:-rc\d*)?", result.stdout.strip())
             if found and tuple(map(int, found.groups())) < (3, 2):
-                status["tmux_warning"] = "tmux 3.2 or newer is required for Baran terminal sessions"
+                status["tmux_warning"] = "tmux 3.2 or newer is required for Mofuro terminal sessions"
     except subprocess.TimeoutExpired:
         status["tmux_server_running"] = None
         status["tmux_session_count"] = None
@@ -778,7 +778,7 @@ def opencode_lines(data):
         return []
     lines = [f"opencode {version}" if version else "opencode version unknown"]
     if version and not version.startswith("2."):
-        lines.append("  warning: opencode 2.x is required for the Baran chat")
+        lines.append("  warning: opencode 2.x is required for the Mofuro chat")
     named = f" ({data['opencode_service_version']})" if data.get("opencode_service_version") else ""
     lines.append("  opencode service: " + {
         "none": "no service file; opencode 2.x starts it when it runs",

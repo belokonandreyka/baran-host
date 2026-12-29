@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sends a push notification to the phones registered by the Baran app.
+"""Sends a push notification to the phones registered by the Mofuro app.
 
 Phones registered through the push relay (baran.party) get the title and
 text sealed with their own key (ChaCha20-Poly1305, seal.py): the relay holds

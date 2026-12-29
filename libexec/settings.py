@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host settings the Baran app changes over SSH, kept in ~/.config/baran/settings.json.
+"""Host settings the Mofuro app changes over SSH, kept in ~/.config/baran/settings.json.
 
   baran settings [--json]           show them
   baran settings set NAME on|off    change one

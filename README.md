@@ -1,13 +1,13 @@
 # baran-host
 
-Host-side companion of **Baran**, an iOS SSH terminal for people who run coding
+Host-side companion of **Mofuro**, an iOS SSH terminal for people who run coding
 agents (pi, Claude Code, Codex) on their own machines. It runs on the machine
 you connect to and does three things:
 
 - `baran pair` shows a QR code in the terminal; the app scans it and gets the
   address, user, port and a freshly authorized SSH key (`--text` prints the same
   as one line to paste, for when the code cannot be scanned, e.g. `baran pair`
-  runs in Baran's own terminal on the phone).
+  runs in Mofuro's own terminal on the phone).
 - `baran push` sends a push notification to your phone when an agent is waiting
   for you. The text is sealed on this machine with a key only your phone has,
   and goes through the push relay at baran.party, which holds the APNs key and
@@ -45,6 +45,9 @@ again to update. It needs curl, tar and python3. With Homebrew instead:
 ```sh
 brew install belokonandreyka/baran/baran
 ```
+
+The script also links the same tool as `mofuro`, after the app's name; both
+names run the same commands, and hooks are always written with `baran`.
 
 ## Pair a machine
 
